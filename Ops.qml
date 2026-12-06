@@ -46,6 +46,8 @@ Panel {
 
   readonly property string badgeColor: Lib.badgeColorFor(root.badge)
   readonly property string badgeTip: Lib.badgeTipFor(root.badge)
+  readonly property color secondaryText: Qt.alpha(Commons.Color.popups.text, 0.74)
+  readonly property color activeChipText: (Commons.Color.accent.r * 0.299 + Commons.Color.accent.g * 0.587 + Commons.Color.accent.b * 0.114) > 0.5 ? "#11111b" : "#ffffff"
 
   function activeLoader() {
     switch (tabIndex) {
@@ -321,14 +323,14 @@ Panel {
               Layout.preferredWidth: chipText.implicitWidth + 18
               Layout.preferredHeight: 24
               radius: 12
-              color: root.tabIndex === tabChip.index ? Commons.Color.accent : mouse.containsMouse ? "#14ffffff" : "transparent"
+              color: root.tabIndex === tabChip.index ? Commons.Color.accent : mouse.containsMouse ? Qt.alpha(Commons.Color.popups.text, 0.10) : "transparent"
 
               Text {
                 id: chipText
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
                 text: parent.modelData
-                color: root.tabIndex === parent.index ? "#11111b" : Commons.Color.muted
+                color: root.tabIndex === parent.index ? root.activeChipText : root.secondaryText
                 font.family: Style.font.family
                 font.pixelSize: 17
               }
@@ -347,7 +349,7 @@ Panel {
             id: refreshBtn
             textFormat: Text.PlainText
             text: "\u27f3"
-            color: Commons.Color.muted
+            color: root.secondaryText
             font.family: Style.font.family
             font.pixelSize: 20
 
@@ -367,7 +369,7 @@ Panel {
           }
         }
 
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: "#20ffffff" }
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Qt.alpha(Commons.Color.popups.text, 0.16) }
 
         StackLayout {
           Layout.fillWidth: true

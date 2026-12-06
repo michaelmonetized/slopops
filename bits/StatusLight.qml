@@ -12,8 +12,10 @@ Rectangle {
   height: 9
   radius: 5
   anchors.verticalCenter: parent ? parent.verticalCenter : undefined
-  color: status === "ok" ? "#a6e3a1" : status === "warn" ? "#f9e2af" : status === "down" ? "#f38ba8" : "#585b70"
-  opacity: status === "na" ? 0.45 : 1.0
+  color: status === "ok" ? "#a6e3a1" : status === "warn" ? "#f9e2af" : status === "down" ? "#f38ba8" : "#7f849c"
+  opacity: 1.0
+  border.width: 1
+  border.color: status === "na" ? "#9399b2" : Qt.darker(color, 1.35)
 
   HoverHandler {
     id: hover

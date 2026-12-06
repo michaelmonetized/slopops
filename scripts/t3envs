@@ -224,7 +224,7 @@ class Mcp:
 def probe(token):
     mcp = Mcp(token)
     mcp.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                           "clientInfo": {"name": "slopops-t3envs", "version": "0.2.0"}})
+                           "clientInfo": {"name": "slopops-t3envs", "version": "0.1.0"}})
     mcp.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
     env = mcp.call("t3_environment_read", {})
     out.update({"label": env.get("label"), "version": env.get("serverVersion"),
@@ -384,7 +384,7 @@ async function probe(token) {
     if (res.isError) throw new Error((res.content || []).map((c) => c.text || "").join("").slice(0, 200));
     return res.structuredContent || JSON.parse(res.content[0].text);
   };
-  await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "slopops-t3envs", version: "0.2.0" } });
+  await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "slopops-t3envs", version: "0.1.0" } });
   await post({ jsonrpc: "2.0", method: "notifications/initialized" });
   const env = await call("t3_environment_read", {});
   Object.assign(out, { label: env.label, version: env.serverVersion, environmentId: env.environmentId, platform: env.platform });

@@ -18,6 +18,7 @@ Item {
   property int selectedIndex: -1
   property real lastFetchedMs: 0
   property string scriptPath: Lib.localPath(Qt.resolvedUrl("../scripts/t3envs"))
+  readonly property color secondaryText: Qt.alpha(Commons.Color.popups.text, 0.74)
 
   readonly property var cols: {
     var c = ["ts"]
@@ -129,7 +130,7 @@ Item {
         property int onlineCount: t.peers.filter(function (p) { return p.online }).length
         textFormat: Text.PlainText
         text: t.peers.length > 0 ? onlineCount + "/" + t.peers.length + " online" : ""
-        color: Commons.Color.muted
+        color: t.secondaryText
         font.family: Style.font.family
         font.pixelSize: 17
       }
@@ -154,7 +155,7 @@ Item {
           Text {
             textFormat: Text.PlainText
             text: legendChip.modelData
-            color: Commons.Color.muted
+            color: t.secondaryText
             font.family: Style.font.family
             font.pixelSize: 15
             anchors.verticalCenter: parent.verticalCenter
@@ -168,7 +169,7 @@ Item {
       visible: t.err !== ""
       textFormat: Text.PlainText
       text: t.err
-      color: "#f9e2af"
+      color: Commons.Color.warning
       font.family: Style.font.family
       font.pixelSize: 17
       wrapMode: Text.Wrap
@@ -199,7 +200,11 @@ Item {
             width: parent.width
             height: 30
             radius: 6
-            color: ((rowMouse.containsMouse && peerRow.modelData.online) || t.selectedIndex === peerRow.index) ? "#14ffffff" : "#08ffffff"
+            color: ((rowMouse.containsMouse && peerRow.modelData.online) || t.selectedIndex === peerRow.index)
+                   ? Qt.alpha(Commons.Color.popups.text, 0.12)
+                   : Qt.alpha(Commons.Color.popups.text, 0.05)
+            border.width: t.selectedIndex === peerRow.index ? 1 : 0
+            border.color: Commons.Color.accent
 
             MouseArea {
               id: rowMouse
@@ -209,77 +214,85 @@ Item {
               onClicked: t.openShell(peerRow.modelData)
             }
 
-            Rectangle {
-              id: onlineDot
-              anchors.left: parent.left
+            RowLayout {
+              id: rowLayout
+              anchors.fill: parent
               anchors.leftMargin: 8
-              anchors.verticalCenter: parent.verticalCenter
-              width: 8
-              height: 8
-              radius: 4
-              color: peerRow.modelData.online ? "#a6e3a1" : "#585b70"
-
-              HoverHandler { id: onlineDotHover }
-              PanelToolTip {
-                visible: onlineDotHover.hovered
-                text: peerRow.modelData.online ? "online" : "offline"
-              }
-            }
-
-            Text {
-              anchors.left: parent.left
-              anchors.leftMargin: 24
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: peerRow.modelData.name + (peerRow.modelData.self ? "  (this machine)" : "")
-              color: Commons.Color.popups.text
-              font.family: Style.font.family
-              font.pixelSize: 18
-              elide: Text.ElideRight
-              width: Math.min(implicitWidth, parent.width * 0.4)
-            }
-
-            Text {
-              id: t3Line
-              anchors.left: parent.left
-              anchors.leftMargin: 24 + parent.width * 0.4 + 8
-              anchors.right: ipText.left
               anchors.rightMargin: 10
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: t.t3Summary(peerRow.modelData)
-              color: peerRow.modelData.t3 === "ok" && peerRow.modelData.active > 0 ? "#f9e2af" : Commons.Color.muted
-              font.family: Style.font.family
-              font.pixelSize: 15
-              elide: Text.ElideRight
-            }
-
-            Text {
-              id: ipText
-              anchors.right: lightsRow.left
-              anchors.rightMargin: 14
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: peerRow.modelData.ip
-              color: Commons.Color.muted
-              font.family: Style.font.family
-              font.pixelSize: 15
-            }
-
-            Row {
-              id: lightsRow
-              anchors.right: parent.right
-              anchors.rightMargin: 10
-              anchors.verticalCenter: parent.verticalCenter
               spacing: 10
 
-              Repeater {
-                model: t.cols
+              Rectangle {
+                id: onlineDot
+                Layout.preferredWidth: 8
+                Layout.preferredHeight: 8
+                Layout.alignment: Qt.AlignVCenter
+                radius: 4
+                color: peerRow.modelData.online ? "#a6e3a1" : "#7f849c"
+                border.width: 1
+                border.color: peerRow.modelData.online ? Qt.darker(color, 1.35) : "#9399b2"
 
-                StatusLight {
-                  required property string modelData
-                  status: t.lightState(peerRow.modelData, modelData)
-                  tooltipText: t.lightTip(peerRow.modelData, modelData)
+                HoverHandler { id: onlineDotHover }
+                PanelToolTip {
+                  visible: onlineDotHover.hovered
+                  text: peerRow.modelData.online ? "online" : "offline"
+                }
+              }
+
+              Text {
+                id: nameText
+                Layout.alignment: Qt.AlignVCenter
+                Layout.minimumWidth: 60
+                Layout.preferredWidth: Math.min(implicitWidth, Math.round(peerRow.width * 0.42))
+                Layout.maximumWidth: Math.round(peerRow.width * 0.42)
+                textFormat: Text.PlainText
+                text: peerRow.modelData.name + (peerRow.modelData.self ? " (this machine)" : "")
+                color: Commons.Color.popups.text
+                font.family: Style.font.family
+                font.pixelSize: 16
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: t3Line
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.leftMargin: 6
+                Layout.alignment: Qt.AlignVCenter
+                textFormat: Text.PlainText
+                text: t.t3Summary(peerRow.modelData)
+                color: peerRow.modelData.t3 === "ok" && peerRow.modelData.active > 0 ? Commons.Color.warning : t.secondaryText
+                font.family: Style.font.family
+                font.pixelSize: 14
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: ipText
+                Layout.alignment: Qt.AlignVCenter
+                Layout.minimumWidth: 40
+                Layout.preferredWidth: Math.min(implicitWidth, 140)
+                Layout.maximumWidth: 140
+                textFormat: Text.PlainText
+                text: peerRow.modelData.ip
+                color: t.secondaryText
+                font.family: Style.font.family
+                font.pixelSize: 14
+                elide: Text.ElideRight
+              }
+
+              Row {
+                id: lightsRow
+                Layout.alignment: Qt.AlignVCenter
+                spacing: 10
+
+                Repeater {
+                  model: t.cols
+
+                  StatusLight {
+                    required property string modelData
+                    status: t.lightState(peerRow.modelData, modelData)
+                    tooltipText: t.lightTip(peerRow.modelData, modelData)
+                  }
                 }
               }
             }
@@ -290,7 +303,7 @@ Item {
           visible: t.peers.length > 0
           textFormat: Text.PlainText
           text: "click a machine for a quick shell"
-          color: Commons.Color.muted
+          color: t.secondaryText
           font.family: Style.font.family
           font.pixelSize: 14
           topPadding: 4
@@ -300,7 +313,7 @@ Item {
           visible: t.peers.length === 0 && t.err === "" && !fetching.visible
           textFormat: Text.PlainText
           text: "no devices yet — waiting for first scan"
-          color: Commons.Color.muted
+          color: t.secondaryText
           font.family: Style.font.family
           font.pixelSize: 17
         }
@@ -310,11 +323,11 @@ Item {
 
   Text {
     id: fetching
-    visible: proc.running
+    visible: proc.running && t.peers.length === 0
     anchors.centerIn: parent
     textFormat: Text.PlainText
     text: "probing…"
-    color: Commons.Color.muted
+    color: t.secondaryText
     font.family: Style.font.family
     font.pixelSize: 17
   }

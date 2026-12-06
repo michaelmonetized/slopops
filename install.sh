@@ -204,16 +204,15 @@ else
     cp -P "$f" "$STAGE/scripts/$base"
   done
 
-  chmod 0644 "$STAGE/scripts/_env.sh" "$STAGE/scripts/_http.py"
-  chmod 0755 \
-    "$STAGE/scripts/fleet.sh" \
-    "$STAGE/scripts/issues.sh" \
-    "$STAGE/scripts/posthog.sh" \
-    "$STAGE/scripts/promote.sh" \
-    "$STAGE/scripts/sentry.sh" \
-    "$STAGE/scripts/status.sh" \
-    "$STAGE/scripts/vercel.sh" \
-    "$STAGE/scripts/t3envs"
+  for f in "$STAGE"/scripts/*; do
+    [[ -f "$f" ]] || continue
+    base="$(basename "$f")"
+    if [[ "$base" == _* ]]; then
+      chmod 0644 "$f"
+    else
+      chmod 0755 "$f"
+    fi
+  done
 
   # Preserve legacy <target>/secrets.env only if it is a regular non-symlink file.
   if [[ ! -L "$TARGET" && -d "$TARGET" ]]; then

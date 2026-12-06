@@ -1,8 +1,20 @@
-# slopops
+# SlopOps
 
-An Omarchy (`omarchy-shell`) Quickshell bar widget for Hyprland that puts your Tailscale fleet, Vercel deployments, Sentry errors (cloud or self-hosted), PostHog traffic (US, EU, or self-hosted), and GitHub issues/PRs into one tabbed popup. Every integration is optional and degrades gracefully -- configure only the services you use.
+[![GitHub Actions CI workflow status](https://github.com/michaelmonetized/slopops/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/michaelmonetized/slopops/actions/workflows/ci.yml)
 
-[What It Shows](#what-it-shows) · [Quickstart](#quickstart) · [Requirements](#requirements) · [Update and Uninstall](#update-and-uninstall) · [Configuration Reference](#configuration-reference) · [Credentials and Environment Variables](#credentials-and-environment-variables) · [Tailscale Fleet, SSH Quick Shell, and T3 Code](#tailscale-fleet-ssh-quick-shell-and-t3-code) · [Troubleshooting](#troubleshooting) · [Files](#files) · [License](#license)
+**SlopOps** (`slopops`) is an Omarchy (`omarchy-shell`) Quickshell status bar widget for Hyprland that puts your Tailscale fleet, Vercel deployments, Sentry errors (cloud or self-hosted), PostHog traffic (US, EU, or self-hosted), and GitHub issues/PRs into one tabbed popup. Every integration is optional and degrades gracefully — configure only the services you use.
+
+![SlopOps popup showing the Fleet tab active alongside Deploys, Sentry, Traffic, and Issues tabs, with 5/6 synthetic Tailscale hosts online (devbox idle, build-01 and worker-02 running T3 threads, edge-eu without T3, db-staging needing a T3 credential, and nas-backup offline)](docs/preview.png)
+
+*Fleet tab preview (synthetic data): `devbox` and `build-01` have ports `22` and `5900` open; `worker-02`, `edge-eu`, and `db-staging` have port `22` open and `5900` closed; `nas-backup` is offline. See the [Fleet Status-Light Legend](#fleet-status-light-legend) for all states, or switch tabs with a click or keys `1`–`5`.*
+
+```bash
+omarchy plugin add https://github.com/michaelmonetized/slopops.git --enable
+```
+
+Zero tokens required to start — see [Installation & Quickstart](#installation--quickstart) for optional API credentials and the local `./install.sh` workflow.
+
+[What It Shows](#what-it-shows) · [Installation & Quickstart](#installation--quickstart) · [Requirements](#requirements) · [Update and Uninstall](#update-and-uninstall) · [Configuration Reference](#configuration-reference) · [Credentials and Environment Variables](#credentials-and-environment-variables) · [Tailscale Fleet, SSH Quick Shell, and T3 Code](#tailscale-fleet-ssh-quick-shell-and-t3-code) · [Troubleshooting](#troubleshooting) · [Files](#files) · [License](#license)
 
 ## What It Shows
 
@@ -51,7 +63,7 @@ Each Fleet row pairs status lights with plain-text summaries and hover tooltips 
   - `omarchy-shell slopops status` (prints the current plain-text badge status)
 - **Terminal / Screen-Reader CLI Access**: All underlying scripts (`scripts/t3envs list`, `scripts/status.sh`, `scripts/vercel.sh`, `scripts/sentry.sh`, `scripts/posthog.sh`, `scripts/issues.sh`) support `--help` and produce plain-text or JSON output directly in your terminal.
 
-## Quickstart
+## Installation & Quickstart
 
 Every credential is optional -- you can put SlopOps on your bar in one command with zero tokens and add API keys later.
 
@@ -103,7 +115,7 @@ Right-click the SlopOps icon on your bar to pull fresh data immediately, or veri
 ```bash
 omarchy plugin list
 bash ~/.config/omarchy/plugins/slopops/scripts/status.sh
-python3 ~/.config/omarchy/plugins/slopops/scripts/t3envs list
+python3 ~/.config/omarchy/plugins/slopops/scripts/t3envs list   # pass --no-t3 if not using T3 Code
 ```
 
 `omarchy plugin list` should include `slopops`, `status.sh` should print a single-line JSON summary (with `"creds"` showing which tokens are loaded), and `t3envs list` should print your Tailscale machine table.
@@ -256,8 +268,10 @@ scripts/t3envs open workstation         # same, in a new terminal window
 - `install.sh`, `uninstall.sh` -- idempotent local installer and uninstaller
 - `secrets.env.example` -- credential template (never commit real `secrets.env`)
 - `tests/test_slopops.py` -- stdlib unit, install/uninstall, config-parity, and QML regression tests
+- `.github/workflows/ci.yml`, `.github/dependabot.yml` -- GitHub Actions CI (`bash -n`, `py_compile`, `unittest`, `gitleaks`) and monthly Actions update checks
+- `docs/preview.png` -- synthetic-data headless popup preview image used in documentation
 - `drafts/` -- release notes and maintainer publish checklists
 
 ## License
 
-[MIT](LICENSE)
+[MIT License](LICENSE)

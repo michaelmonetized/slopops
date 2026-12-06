@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check bash syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' sh_files < <(
+            python3 -B -c '
+          import os, sys
+          found = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in sorted(dirs) if d != ".git"]
+              for name in sorted(files):
+                  path = os.path.join(root, name)
+                  if os.path.islink(path):
+                      continue
+                  if name.endswith(".sh"):
+                      found.append(path)
+                      continue
+                  try:
+                      with open(path, "rb") as f:
+                          first = f.readline(128)
+                  except OSError:
+                      continue
+                  if first.startswith(b"#!") and b"bash" in first:
+                      found.append(path)
+          for p in found:
+              sys.stdout.write(p + "\0")
+          '
+          )
+          (( ${#sh_files[@]} > 0 )) || { echo "No bash scripts found" >&2; exit 1; }
+          for f in "${sh_files[@]}"; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+
+      - name: Check Python syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' py_files < <(
+            python3 -B -c '
+          import os, sys
+          found = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in sorted(dirs) if d != ".git"]
+              for name in sorted(files):
+                  path = os.path.join(root, name)
+                  if os.path.islink(path):
+                      continue
+                  if name.endswith(".py"):
+                      found.append(path)
+                      continue
+                  try:
+                      with open(path, "rb") as f:
+                          first = f.readline(128)
+                  except OSError:
+                      continue
+                  if first.startswith(b"#!") and b"python3" in first:
+                      found.append(path)
+          for p in found:
+              sys.stdout.write(p + "\0")
+          '
+          )
+          (( ${#py_files[@]} > 0 )) || { echo "No Python files found" >&2; exit 1; }
+          PYTHONPYCACHEPREFIX="${RUNNER_TEMP}/pycache" python3 -B -m py_compile "${py_files[@]}"
+
+      - name: Verify zero symlinks
+        shell: bash
+        run: |
+          set -euo pipefail
+          links="$(find . -name .git -prune -o -type l -print)"
+          if [[ -n "$links" ]]; then
+            echo "Symlinks are forbidden in Omarchy plugin repositories:" >&2
+            echo "$links" >&2
+            exit 1
+          fi
+
+      - name: Run unittest suite
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          SLOPOPS_REQUIRE_NODE: "1"
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tests -v
+
+      - name: Verify release tag matches manifest version
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          [[ "$REF_TYPE" == "tag" ]] || { echo "Unexpected REF_TYPE: $REF_TYPE" >&2; exit 1; }
+          python3 -B -c '
+          import json, os, sys
+          tag = os.environ["REF_NAME"]
+          with open("manifest.json", "r", encoding="utf-8") as f:
+              version = json.load(f).get("version")
+          expected = f"v{version}"
+          if tag != expected:
+              sys.stderr.write(f"Tag {tag!r} does not match manifest.json version {expected!r}\n")
+              sys.exit(1)
+          print(f"Verified tag {tag} matches manifest.json version {version}")
+          '
+
+  gitleaks:
+    name: Secret Scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan repository history and working tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          for forbidden in .gitleaks.toml .gitleaksignore; do
+            if [[ -e "$forbidden" || -L "$forbidden" ]]; then
+              echo "Unexpected gitleaks override file in repository: $forbidden" >&2
+              exit 1
+            fi
+          done
+
+          tmp="$(mktemp -d "${RUNNER_TEMP}/gitleaks.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+
+          tarball="${tmp}/gitleaks.tar.gz"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 2 -o "$tarball" "$url"
+          printf '%s  %s\n' "$GITLEAKS_SHA256" "$tarball" | sha256sum -c -
+
+          tar -xzf "$tarball" -C "$tmp" --no-same-owner --no-same-permissions -- gitleaks
+          bin="${tmp}/gitleaks"
+          [[ -f "$bin" && ! -L "$bin" ]] || { echo "Extracted gitleaks binary missing or symlink" >&2; exit 1; }
+          chmod 0755 "$bin"
+
+          empty_ignore="${tmp}/empty-ignore"
+          : > "$empty_ignore"
+
+          "$bin" git --redact --verbose --no-banner --ignore-gitleaks-allow --gitleaks-ignore-path "$empty_ignore"
+          "$bin" dir --redact --verbose --no-banner --ignore-gitleaks-allow --gitleaks-ignore-path "$empty_ignore" .

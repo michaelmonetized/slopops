@@ -11,6 +11,7 @@ import shlex
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import zlib
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
@@ -141,7 +143,7 @@ class MockHttpServer:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
         return self
 
@@ -1056,10 +1058,14 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                 self.assertIn("MACHINE", r_tbl.stdout)
                 self.assertIn("devbox (local)", r_tbl.stdout)
 
-                # Test PROBE_JS directly if node is installed (including [::1] and non-loopback refusal).
-                if shutil.which("node"):
+                # Test PROBE_JS directly if node is installed (or require when SLOPOPS_REQUIRE_NODE=1).
+                node_bin = shutil.which("node")
+                if not node_bin and os.environ.get("SLOPOPS_REQUIRE_NODE") == "1":
+                    self.fail("node is required when SLOPOPS_REQUIRE_NODE=1")
+                if node_bin:
+                    # 1. Valid cached token
                     r_js = subprocess.run(
-                        ["node", "-", "0"],
+                        [node_bin, "-", "0"],
                         input=t3m.PROBE_JS,
                         env=env,
                         capture_output=True,
@@ -1071,6 +1077,54 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                     self.assertEqual(js_out["t3"], "ok")
                     self.assertEqual(js_out["projectCount"], 2)
                     self.assertEqual(js_out["active"], 2)
+
+                    # 2. Stale token triggers 401 -> re-mint -> atomic 0600 write
+                    with open(tok_file, "w", encoding="utf-8") as f:
+                        f.write("stale-js-tok\n")
+                    r_js_remint = subprocess.run(
+                        [node_bin, "-", "1"],
+                        input=t3m.PROBE_JS,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(r_js_remint.returncode, 0, r_js_remint.stderr)
+                    js_remint = json.loads(r_js_remint.stdout.strip().splitlines()[-1])
+                    self.assertEqual(js_remint["t3"], "ok")
+                    self.assertEqual(stat.S_IMODE(os.lstat(tok_file).st_mode), 0o600)
+
+                    # 3. Missing token with mint=0 reports t3: "auth"
+                    os.unlink(tok_file)
+                    r_js_auth = subprocess.run(
+                        [node_bin, "-", "0"],
+                        input=t3m.PROBE_JS,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(r_js_auth.returncode, 0, r_js_auth.stderr)
+                    self.assertEqual(json.loads(r_js_auth.stdout.strip().splitlines()[-1])["t3"], "auth")
+                    with open(tok_file, "w", encoding="utf-8") as f:
+                        f.write("minted-valid-token\n")
+                    os.chmod(tok_file, 0o600)
+
+                    # 4. Non-loopback origin refused in PROBE_JS
+                    t3_bad = os.path.join(td, "t3home-badjs")
+                    os.makedirs(os.path.join(t3_bad, "userdata"), exist_ok=True)
+                    with open(os.path.join(t3_bad, "userdata", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": "https://evil.example:3773"}, f)
+                    r_js_bad = subprocess.run(
+                        [node_bin, "-", "0"],
+                        input=t3m.PROBE_JS,
+                        env=dict(env, T3CODE_HOME=t3_bad),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(r_js_bad.returncode, 0, r_js_bad.stderr)
+                    self.assertIn("non-loopback", json.loads(r_js_bad.stdout.strip().splitlines()[-1])["error"])
 
                 # fleet.sh --t3-port 0 skips T3 probe (`t3 == "na"`).
                 d_not3 = json.loads(subprocess.run(["bash", f"{SCRIPTS_DIR}/fleet.sh", "--t3-port", "0"], env=env, capture_output=True, text=True).stdout)
@@ -1158,21 +1212,67 @@ class TestInstallUninstall(unittest.TestCase):
                 self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh", "--force"], env=bad_env, capture_output=True).returncode, 0)
 
             # 1. Fresh install
+            # Assert repo-only directories exist before asserting install.sh excludes them (non-vacuous).
+            self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, ".github")))
+            self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "docs")))
+            self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "tests")))
+            self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "drafts")))
+
             r1 = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env, capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
-            self.assertTrue(os.path.isfile(os.path.join(target, "Ops.qml")))
-            self.assertFalse(os.path.exists(os.path.join(target, "tests")))
-            self.assertFalse(os.path.exists(os.path.join(target, "drafts")))
-            self.assertFalse(os.path.exists(os.path.join(target, ".git")))
+            for req_file in ("manifest.json", "Ops.qml", "lib.js", "LICENSE", "README.md", "secrets.env.example"):
+                self.assertTrue(os.path.isfile(os.path.join(target, req_file)), f"missing installed runtime file: {req_file}")
+            for sub in ("bits", "tabs"):
+                for name in sorted(os.listdir(os.path.join(REPO_ROOT, sub))):
+                    if name.endswith(".qml"):
+                        self.assertTrue(os.path.isfile(os.path.join(target, sub, name)), f"missing installed {sub}/{name}")
+            for excluded in ("tests", "drafts", "docs", ".github", ".git"):
+                self.assertFalse(os.path.exists(os.path.join(target, excluded)), f"install.sh must exclude {excluded}")
             self.assertFalse(os.path.exists(os.path.join(target, "scripts", "__pycache__")))
-            for exe in ("fleet.sh", "issues.sh", "posthog.sh", "promote.sh", "sentry.sh", "status.sh", "vercel.sh", "t3envs"):
-                self.assertTrue(os.access(os.path.join(target, "scripts", exe), os.X_OK), f"missing +x on {exe}")
-            self.assertTrue(os.path.isfile(os.path.join(target, "scripts", "_env.sh")))
-            self.assertTrue(os.path.isfile(os.path.join(target, "scripts", "_http.py")))
-            # Zero symlinks anywhere inside installed target.
-            for root_d, dirs, files in os.walk(target):
-                for n in dirs + files:
-                    self.assertFalse(os.path.islink(os.path.join(root_d, n)))
+
+            # Dynamic script permission parity: `_*` helpers -> 0644, runnable scripts -> 0755.
+            repo_scripts = list_repo_scripts()
+            self.assertGreaterEqual(len(repo_scripts), 10)
+            for name in repo_scripts:
+                dst = os.path.join(target, "scripts", name)
+                self.assertTrue(os.path.isfile(dst), f"missing installed script: {name}")
+                mode = stat.S_IMODE(os.lstat(dst).st_mode)
+                if name.startswith("_"):
+                    self.assertEqual(mode, 0o644, f"helper {name} should be 0644, got {oct(mode)}")
+                else:
+                    self.assertEqual(mode, 0o755, f"script {name} should be 0755, got {oct(mode)}")
+
+            # Mirror omarchy-plugin-validate against the installed target (runs everywhere, including CI).
+            validate_plugin_dir(self, target)
+
+            # Non-vacuous __pycache__ / *.env / t3-mcp-token exclusion & source-symlink refusal on a temp repo copy.
+            repo_copy = os.path.join(td, "repo-copy")
+            shutil.copytree(REPO_ROOT, repo_copy, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            os.makedirs(os.path.join(repo_copy, "scripts", "__pycache__"), exist_ok=True)
+            with open(os.path.join(repo_copy, "scripts", "__pycache__", "dummy.pyc"), "wb") as f:
+                f.write(b"fake")
+            with open(os.path.join(repo_copy, "scripts", "stray.env"), "w", encoding="utf-8") as f:
+                f.write("VERCEL_TOKEN=never-copy\n")
+            with open(os.path.join(repo_copy, "scripts", "t3-mcp-token"), "w", encoding="utf-8") as f:
+                f.write("never-copy\n")
+            copy_target = os.path.join(td, "copy-target")
+            r_pyc = subprocess.run(
+                ["bash", os.path.join(repo_copy, "install.sh"), "--no-enable"],
+                env=dict(env, SLOPOPS_PLUGIN_DIR=copy_target),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_pyc.returncode, 0, r_pyc.stdout + r_pyc.stderr)
+            self.assertFalse(os.path.exists(os.path.join(copy_target, "scripts", "__pycache__")))
+            self.assertFalse(os.path.exists(os.path.join(copy_target, "scripts", "stray.env")))
+            self.assertFalse(os.path.exists(os.path.join(copy_target, "scripts", "t3-mcp-token")))
+            # Source symlink inside scripts/ must cause install.sh to fail closed.
+            os.symlink("/etc/hosts", os.path.join(repo_copy, "scripts", "evil.sh"))
+            r_symlink_src = subprocess.run(
+                ["bash", os.path.join(repo_copy, "install.sh"), "--no-enable"],
+                env=dict(env, SLOPOPS_PLUGIN_DIR=copy_target),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_symlink_src.returncode, 0)
 
             # Validate installed target with real omarchy plugin validate if present.
             if shutil.which("omarchy"):
@@ -1285,6 +1385,26 @@ class TestInstallUninstall(unittest.TestCase):
             with open(migrated, "r", encoding="utf-8") as f:
                 self.assertIn("VERCEL_TOKEN=legacy-only", f.read())
 
+            # Symlinked legacy secrets.env inside target is refused on upgrade & uninstall migration.
+            xdg_sym = os.path.join(td, "xdg-sym")
+            env_sym = dict(env, XDG_CONFIG_HOME=xdg_sym)
+            self.assertEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env_sym, capture_output=True).returncode, 0)
+            os.unlink(os.path.join(xdg_sym, "slopops", "secrets.env"))
+            outside = os.path.join(td, "outside-secret.env")
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write("VERCEL_TOKEN=do-not-copy\n")
+            os.symlink(outside, os.path.join(target, "secrets.env"))
+            r_sym_up = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env_sym, capture_output=True, text=True)
+            self.assertEqual(r_sym_up.returncode, 0, r_sym_up.stderr)
+            self.assertIn("Refusing to copy symlinked legacy secrets", r_sym_up.stderr)
+            self.assertFalse(os.path.lexists(os.path.join(target, "secrets.env")))
+            os.symlink(outside, os.path.join(target, "secrets.env"))
+            os.unlink(os.path.join(xdg_sym, "slopops", "secrets.env"))
+            r_sym_rm = subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh"], env=env_sym, capture_output=True, text=True)
+            self.assertEqual(r_sym_rm.returncode, 0, r_sym_rm.stderr)
+            self.assertIn("Refusing to migrate symlinked legacy secrets", r_sym_rm.stderr)
+            self.assertFalse(os.path.exists(os.path.join(xdg_sym, "slopops", "secrets.env")))
+
             # 9. Stubbed live omarchy + omarchy-shell CLI integration (--section, upgrade reload, uninstall disable, stopped shell).
             cli_bin = os.path.join(td, "cli-bin")
             cli_log = os.path.join(td, "cli.log")
@@ -1328,27 +1448,148 @@ exit 0
             self.assertIn("omarchy-shell is not running", r_stopped.stdout)
 
 
+VALID_SECTIONS = {"left", "centerBegin", "center", "centerEnd", "tray", "right"}
+KIND_ENTRYPOINTS = {
+    "bar": "bar",
+    "bar-widget": "barWidget",
+    "menu": "menu",
+    "overlay": "overlay",
+    "panel": "panel",
+    "service": "service",
+}
+
+
+def list_repo_scripts():
+    """Shared scripts/ inventory matching install.sh & .gitignore exclusions."""
+    return [
+        name for name in sorted(os.listdir(SCRIPTS_DIR))
+        if not name.startswith(".")
+        and os.path.isfile(os.path.join(SCRIPTS_DIR, name))
+        and not name.endswith((".pyc", ".pyo", ".env"))
+        and name != "t3-mcp-token"
+    ]
+
+
+def validate_plugin_dir(tc, plugin_dir):
+    """Single-source-of-truth mirror of `omarchy plugin validate` (runs on Ubuntu CI & locally)."""
+    manifest_path = os.path.join(plugin_dir, "manifest.json")
+    tc.assertTrue(os.path.isfile(manifest_path) and not os.path.islink(manifest_path), f"missing manifest.json in {plugin_dir}")
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        m = json.load(f)
+    tc.assertIsInstance(m, dict)
+
+    # Strict integer 1 (reject bool True and string "1").
+    sv = m.get("schemaVersion")
+    tc.assertTrue(type(sv) is int and sv == 1, f"schemaVersion must be integer 1, got {sv!r}")
+
+    for field in ("id", "name", "version", "kinds", "entryPoints"):
+        tc.assertIn(field, m, f"manifest missing required field {field!r}")
+
+    pid = m["id"]
+    tc.assertIsInstance(pid, str)
+    tc.assertRegex(pid, r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+    tc.assertNotIn("..", pid)
+    tc.assertFalse(pid.startswith("omarchy."), f"reserved plugin id: {pid}")
+
+    version = m["version"]
+    tc.assertIsInstance(version, str)
+    tc.assertRegex(version, r"\A\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?\Z")
+
+    kinds = m["kinds"]
+    tc.assertIsInstance(kinds, list)
+    tc.assertGreater(len(kinds), 0)
+
+    entry_points = m["entryPoints"]
+    tc.assertIsInstance(entry_points, dict)
+    real_root = os.path.realpath(plugin_dir)
+    for key, ep in entry_points.items():
+        tc.assertIsInstance(ep, str)
+        tc.assertTrue(len(ep) > 0, f"empty entryPoint for {key}")
+        tc.assertNotIn("\n", ep)
+        tc.assertFalse(ep.startswith("/"), f"entryPoint must be relative: {ep!r}")
+        tc.assertNotIn("..", ep, f"entryPoint must not contain '..': {ep!r}")
+        full = os.path.join(plugin_dir, ep)
+        tc.assertFalse(os.path.islink(full), f"entryPoint must not be symlink: {ep!r}")
+        tc.assertTrue(os.path.isfile(full), f"entryPoint missing: {ep!r}")
+        tc.assertEqual(os.path.commonpath([real_root, os.path.realpath(full)]), real_root)
+
+    for kind, ep_key in KIND_ENTRYPOINTS.items():
+        if kind in kinds:
+            tc.assertIn(ep_key, entry_points, f"kind {kind!r} requires entryPoints.{ep_key!r}")
+
+    bw = m.get("barWidget")
+    if isinstance(bw, dict):
+        if "defaultSection" in bw:
+            tc.assertIn(bw["defaultSection"], VALID_SECTIONS)
+        defaults = bw.get("defaults") or {}
+        for entry in bw.get("schema") or []:
+            k = entry["key"]
+            if entry.get("type") == "integer" and k in defaults:
+                val = defaults[k]
+                tc.assertTrue(type(val) is int, f"default for {k} must be int")
+                if "min" in entry:
+                    tc.assertGreaterEqual(val, entry["min"], f"default for {k} below min")
+                if "max" in entry:
+                    tc.assertLessEqual(val, entry["max"], f"default for {k} above max")
+
+    links = []
+    for root, dirs, files in os.walk(plugin_dir):
+        if ".git" in dirs:
+            dirs.remove(".git")
+        for name in dirs + files:
+            full = os.path.join(root, name)
+            if os.path.islink(full):
+                links.append(full)
+    tc.assertEqual(links, [], f"symlinks forbidden in Omarchy plugin folders: {links}")
+    return m
+
+
+def parse_env_allowlist():
+    with open(os.path.join(SCRIPTS_DIR, "_env.sh"), "r", encoding="utf-8") as f:
+        src = f.read()
+    m = re.search(r"_slopops_key_allowed\(\)\s*\{.*?case\s+\"\$1\"\s+in\s+([A-Z0-9_|]+)\)", src, re.S)
+    if not m:
+        raise AssertionError("Could not parse _slopops_key_allowed() from scripts/_env.sh")
+    return tuple(m.group(1).split("|"))
+
+
 class TestParityAndQmlSafety(unittest.TestCase):
     def test_zero_symlinks_in_repo(self):
-        links = []
-        for root, dirs, files in os.walk(REPO_ROOT):
-            if ".git" in dirs:
-                dirs.remove(".git")
-            for name in dirs + files:
-                full = os.path.join(root, name)
-                if os.path.islink(full):
-                    links.append(full)
-        self.assertEqual(links, [], f"symlinks forbidden in Omarchy plugin repos: {links}")
+        validate_plugin_dir(self, REPO_ROOT)
+        if shutil.which("omarchy"):
+            rv = subprocess.run(["omarchy", "plugin", "validate", REPO_ROOT], capture_output=True, text=True, timeout=10)
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
 
     def test_manifest_qml_readme_config_parity(self):
-        with open(os.path.join(REPO_ROOT, "manifest.json"), "r", encoding="utf-8") as f:
-            manifest = json.load(f)
+        manifest = validate_plugin_dir(self, REPO_ROOT)
         with open(os.path.join(REPO_ROOT, "Ops.qml"), "r", encoding="utf-8") as f:
             ops_qml = f.read()
         with open(os.path.join(REPO_ROOT, "README.md"), "r", encoding="utf-8") as f:
             readme = f.read()
         with open(os.path.join(REPO_ROOT, "secrets.env.example"), "r", encoding="utf-8") as f:
             sec_example = f.read()
+
+        # Version & URL parity across manifest.json, _http.py, t3envs, README.md, and drafts.
+        version = manifest["version"]
+        self.assertEqual(_http.USER_AGENT, f"slopops/{version}")
+        with open(os.path.join(SCRIPTS_DIR, "t3envs"), "r", encoding="utf-8") as f:
+            t3_src = f.read()
+        client_versions = re.findall(r'"?slopops-t3envs"?\s*,\s*"?version"?\s*:\s*"([^"]+)"', t3_src)
+        self.assertEqual(len(client_versions), 2)
+        self.assertTrue(all(v == version for v in client_versions), f"t3envs clientInfo mismatch: {client_versions}")
+        for url_field in ("homepage", "repository"):
+            self.assertIn(manifest[url_field], readme, f"README missing manifest {url_field}: {manifest[url_field]}")
+        rel_notes_path = os.path.join(REPO_ROOT, "drafts", f"v{version}-release-notes.md")
+        checklist_path = os.path.join(REPO_ROOT, "drafts", f"v{version}-publish-checklist.md")
+        self.assertTrue(os.path.isfile(rel_notes_path), f"missing release notes for v{version}")
+        self.assertTrue(os.path.isfile(checklist_path), f"missing publish checklist for v{version}")
+        with open(rel_notes_path, "r", encoding="utf-8") as f:
+            rel_notes = f.read()
+        self.assertIn(f"/v{version}/docs/preview.png", rel_notes)
+        with open(checklist_path, "r", encoding="utf-8") as f:
+            checklist = f.read()
+        self.assertIn(f"git tag -a v{version}", checklist)
+        self.assertIn(f"gh release create v{version}", checklist)
 
         defaults = manifest["barWidget"]["defaults"]
         schema = manifest["barWidget"]["schema"]
@@ -1374,20 +1615,22 @@ class TestParityAndQmlSafety(unittest.TestCase):
                 f"Ops.qml fallback mismatch for {key} (expected {default_repr})",
             )
 
-        # Validate every `omarchy bar set slopops <key> <val> [--json]` command in README.
+        # Validate every `omarchy bar set slopops <key> <val> [--json]` command in README covers all distinct schema keys.
         bar_set_cmds = re.findall(r"omarchy bar set slopops\s+([^\n`]+)", readme)
         concrete_cmds = [c for c in bar_set_cmds if not c.lstrip().startswith(("<", "."))]
-        self.assertGreaterEqual(len(concrete_cmds), len(schema_keys))
+        covered_keys = set()
         for raw_cmd in concrete_cmds:
             tokens = shlex.split(raw_cmd)
             key, val = tokens[0], tokens[1]
             self.assertIn(key, schema_keys, f"README references unknown key: {key}")
+            covered_keys.add(key)
             if "--json" in tokens:
                 parsed = json.loads(val)
                 if schema_keys[key] == "integer":
-                    self.assertIsInstance(parsed, int)
+                    self.assertTrue(type(parsed) is int, f"expected JSON integer for {key}, got {parsed!r}")
             else:
                 self.assertEqual(schema_keys[key], "string", f"non-string key {key} should use --json")
+        self.assertEqual(covered_keys, set(schema_keys.keys()), f"README bar set examples missing keys: {set(schema_keys) - covered_keys}")
 
         # secrets.env.example must contain zero real/non-empty active tokens.
         for line in sec_example.splitlines():
@@ -1396,13 +1639,283 @@ class TestParityAndQmlSafety(unittest.TestCase):
                 continue
             self.assertTrue(s.endswith("="), f"secrets.env.example must not have non-empty value: {s}")
 
-        # Every allowlisted env var in _env.sh is documented in README.
-        for var in ("VERCEL_TOKEN", "VERCEL_TEAM_ID", "VERCEL_API_URL", "SENTRY_TOKEN", "SENTRY_ORG", "SENTRY_URL", "POSTHOG_KEY", "POSTHOG_URL"):
+        # Dynamically parse allowlisted env vars from scripts/_env.sh; assert README, PROVIDER_ENV_KEYS & status.sh SECRET_KEYS match.
+        allowlisted = parse_env_allowlist()
+        self.assertGreaterEqual(len(allowlisted), 8)
+        self.assertTrue(set(PROVIDER_ENV_KEYS).issuperset(allowlisted), "PROVIDER_ENV_KEYS missing allowlisted env var")
+        with open(os.path.join(SCRIPTS_DIR, "status.sh"), "r", encoding="utf-8") as f:
+            status_src = f.read()
+        sk_match = re.search(r"SECRET_KEYS\s*=\s*\{([^}]+)\}", status_src, re.S)
+        self.assertIsNotNone(sk_match, "SECRET_KEYS not found in scripts/status.sh")
+        status_secret_keys = set(re.findall(r'"([A-Z0-9_]+)"', sk_match.group(1)))
+        self.assertEqual(status_secret_keys, set(allowlisted), "scripts/status.sh SECRET_KEYS drifted from scripts/_env.sh")
+        for var in allowlisted:
             self.assertIn(f"`{var}`", readme)
 
-        # Every entryPoint in manifest.json exists.
-        for ep in manifest["entryPoints"].values():
-            self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, ep)))
+    def test_lib_js_helpers(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            if os.environ.get("SLOPOPS_REQUIRE_NODE") == "1":
+                self.fail("node is required when SLOPOPS_REQUIRE_NODE=1")
+            self.skipTest("node unavailable")
+
+        with open(os.path.join(REPO_ROOT, "lib.js"), "r", encoding="utf-8") as f:
+            raw_js = f.read()
+        # Strip QML's `.pragma library` directive before evaluating in Node.
+        js_body = re.sub(r"^\s*\.pragma\s+library\s*$", "", raw_js, count=1, flags=re.M)
+        harness = js_body + """
+const assert = require("assert");
+const now = Date.now();
+assert.strictEqual(ago(""), "");
+assert.strictEqual(ago("not-a-date"), "not-a-date");
+assert.strictEqual(ago(new Date(now - 30 * 1000).toISOString()), "30s");
+assert.strictEqual(ago(new Date(now - 5 * 60 * 1000).toISOString()), "5m");
+assert.strictEqual(ago(new Date(now - 3 * 3600 * 1000).toISOString()), "3h");
+assert.strictEqual(ago(new Date(now - 2 * 86400 * 1000).toISOString()), "2d");
+assert.strictEqual(ago(new Date(now + 60 * 1000).toISOString()), "0s");
+
+assert.strictEqual(fmt(0), "0");
+assert.strictEqual(fmt(999), "999");
+assert.strictEqual(fmt(1500), "1.5k");
+assert.strictEqual(fmt(2500000), "2.5M");
+assert.strictEqual(fmt(3200000000), "3.2B");
+
+assert.strictEqual(levelColor("error"), "#f38ba8");
+assert.strictEqual(levelColor("FATAL"), "#f38ba8");
+assert.strictEqual(levelColor("warning"), "#f9e2af");
+assert.strictEqual(levelColor("info"), "#89b4fa");
+
+assert.strictEqual(localPath("file:///tmp/my%20dir/a.sh"), "/tmp/my dir/a.sh");
+assert.strictEqual(localPath("file:///tmp/%ZZbad"), "/tmp/%ZZbad");
+
+assert.strictEqual(isHttpUrl("https://example.com/a?b=1#c"), true);
+assert.strictEqual(isHttpUrl("http://127.0.0.1:3773/mcp"), true);
+assert.strictEqual(isHttpUrl(" https://example.com "), false);
+assert.strictEqual(isHttpUrl("javascript:alert(1)"), false);
+assert.strictEqual(isHttpUrl("file:///etc/passwd"), false);
+assert.strictEqual(isHttpUrl('https://example.com/"quote'), false);
+assert.strictEqual(isHttpUrl("https://example.com/\\nnewline"), false);
+
+assert.deepStrictEqual(parsePorts("22, 5900, 0, 65536, -1, abc, 22, 443"), ["22", "5900", "443"]);
+assert.deepStrictEqual(parsePorts(""), []);
+
+assert.strictEqual(clampRefreshSeconds(10, 30), 30);
+assert.strictEqual(clampRefreshSeconds(10, 300), 300);
+assert.strictEqual(clampRefreshSeconds(999999, 30), 86400);
+assert.strictEqual(clampRefreshSeconds("bad", 30), 90);
+assert.strictEqual(clampRefreshSeconds(120.9, 30), 120);
+
+// Full badge color & tooltip matrix.
+assert.strictEqual(badgeColorFor({}), "#f9e2af");
+assert.strictEqual(badgeTipFor({}), "ops: checking...");
+assert.strictEqual(badgeColorFor({ pollError: "exit 1" }), "#f9e2af");
+assert.ok(badgeTipFor({ pollError: "exit 1" }).includes("exit 1"));
+assert.strictEqual(badgeColorFor({ creds: {}, errors: {}, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 0 }), "#f9e2af");
+assert.ok(badgeTipFor({ creds: {}, errors: {}, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 0 }).includes("no services configured"));
+// Zero-token Fleet-only nominal stays green!
+assert.strictEqual(badgeColorFor({ creds: {}, errors: {}, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 3 }), "#a6e3a1");
+assert.strictEqual(badgeTipFor({ creds: {}, errors: {}, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 3 }), "ops: nominal");
+// Partial-stack healthy stays green!
+assert.strictEqual(badgeColorFor({ creds: { vercel: true }, errors: {}, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 0 }), "#a6e3a1");
+// Service error / offline peer -> warning yellow
+assert.strictEqual(badgeColorFor({ creds: { vercel: true }, errors: { vercel: "401" }, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 0 }), "#f9e2af");
+assert.ok(badgeTipFor({ creds: { vercel: true }, errors: { vercel: "401" }, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 0 }).includes("401"));
+assert.strictEqual(badgeColorFor({ creds: { sentry: true }, errors: { sentry: "500" }, deployErrors: 0, sentryErrors: 0, offlinePeers: 0, fleetPeers: 0 }), "#f9e2af");
+assert.strictEqual(badgeColorFor({ creds: {}, errors: {}, deployErrors: 0, sentryErrors: 0, offlinePeers: 2, fleetPeers: 4 }), "#f9e2af");
+assert.ok(badgeTipFor({ creds: {}, errors: {}, deployErrors: 0, sentryErrors: 0, offlinePeers: 2, fleetPeers: 4 }).includes("2 offline peers"));
+// Alert red with truncation + warning suffix
+const alertBadge = { creds: { vercel: true, sentry: true }, errors: {}, deployErrors: 1, sentryErrors: 1200, sentryTruncated: true, offlinePeers: 1, fleetPeers: 2 };
+assert.strictEqual(badgeColorFor(alertBadge), "#f38ba8");
+const alertTip = badgeTipFor(alertBadge);
+assert.ok(alertTip.startsWith("ops: alert - "));
+assert.ok(alertTip.includes("1 deploy project failing"));
+assert.ok(alertTip.includes("1.2k+ sentry events"));
+assert.ok(alertTip.includes("1 offline peer"));
+console.log("LIB_JS_PASS");
+"""
+        r = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LIB_JS_PASS", r.stdout)
+
+    def test_ci_workflow_and_dependabot(self):
+        ci_path = os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml")
+        dep_path = os.path.join(REPO_ROOT, ".github", "dependabot.yml")
+        for p in (ci_path, dep_path):
+            self.assertTrue(os.path.isfile(p) and not os.path.islink(p), f"missing regular file: {p}")
+
+        with open(ci_path, "r", encoding="utf-8") as f:
+            ci = f.read()
+        with open(dep_path, "r", encoding="utf-8") as f:
+            dep = f.read()
+
+        self.assertIn("package-ecosystem: \"github-actions\"", dep)
+
+        # Permissions, timeouts, checkout hardening (assert per-job / per-checkout counts and forbid write perms).
+        self.assertRegex(ci, r"(?m)^permissions:\s*\{\s*\}\s*$")
+        self.assertNotRegex(ci, r"(?m):\s*write\b", "CI workflow must not request write permissions")
+        self.assertGreaterEqual(len(re.findall(r"(?m)^\s*contents:\s*read\s*$", ci)), 2)
+        self.assertGreaterEqual(len(re.findall(r"(?m)^\s*timeout-minutes:\s*\d+\s*$", ci)), 2)
+        self.assertGreaterEqual(len(re.findall(r"(?m)^\s*persist-credentials:\s*false\s*$", ci)), 2)
+        self.assertIn("fetch-depth: 0", ci)
+
+        # Every `uses:` pins a 40-char commit SHA, and all uses of the same action share one SHA.
+        uses_matches = re.findall(r"(?m)^\s*-?\s*uses:\s*([^\s#]+)", ci)
+        self.assertGreaterEqual(len(uses_matches), 2)
+        seen_shas = {}
+        for ref in uses_matches:
+            self.assertRegex(ref, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^\s@]+)?@[0-9a-f]{40}$", f"unpinned action: {ref}")
+            action_name, sha = ref.rsplit("@", 1)
+            if action_name in seen_shas:
+                self.assertEqual(seen_shas[action_name], sha, f"mismatched SHAs for {action_name}")
+            seen_shas[action_name] = sha
+
+        # Zero `${{ ... }}` expression interpolation inside any `run:` block (non-vacuous count check).
+        lines = ci.splitlines()
+        run_blocks = 0
+        i = 0
+        while i < len(lines):
+            m = re.match(r"^(\s*)(?:-\s*)?run:\s*(.*)$", lines[i])
+            if m:
+                run_blocks += 1
+                base_indent = len(m.group(1))
+                inline = m.group(2).strip()
+                if inline and not inline.startswith(("|", ">")):
+                    self.assertNotIn("${{", inline, f"expression interpolation in inline run at line {i + 1}")
+                else:
+                    i += 1
+                    while i < len(lines):
+                        ln = lines[i]
+                        if ln.strip() == "":
+                            i += 1
+                            continue
+                        cur_indent = len(ln) - len(ln.lstrip(" "))
+                        if cur_indent <= base_indent:
+                            i -= 1
+                            break
+                        self.assertNotIn("${{", ln, f"expression interpolation in run block at line {i + 1}: {ln}")
+                        i += 1
+            i += 1
+        self.assertGreaterEqual(run_blocks, 6, f"expected >= 6 run blocks in ci.yml, found {run_blocks}")
+
+        # Required checks in CI workflow (structural, no hardcoded tool versions).
+        self.assertRegex(ci, r'(?s)for\s+(\w+)\s+in\s+[^\n]+;\s*do\b.*?\bbash\s+-n\s+"?\$\1"?.*?\bdone\b', "bash -n must loop per file")
+        self.assertIn("PYTHONPYCACHEPREFIX=", ci)
+        self.assertIn("py_compile", ci)
+        self.assertRegex(ci, r'(?m)^\s*SLOPOPS_REQUIRE_NODE:\s*["\']?1["\']?\s*$')
+        self.assertIn("unittest discover -s tests -v", ci)
+        self.assertIn("GITLEAKS_VERSION:", ci)
+        self.assertIn("GITLEAKS_SHA256:", ci)
+        self.assertIn("sha256sum -c -", ci)
+        self.assertIn(".gitleaks.toml", ci)
+        self.assertIn(".gitleaksignore", ci)
+        self.assertRegex(ci, r'(?m)^\s*"\$bin"\s+git\b(?=.*--redact\b)(?=.*--ignore-gitleaks-allow\b)(?=.*--gitleaks-ignore-path\b)')
+        self.assertRegex(ci, r'(?m)^\s*"\$bin"\s+dir\b(?=.*--redact\b)(?=.*--ignore-gitleaks-allow\b)(?=.*--gitleaks-ignore-path\b)')
+        self.assertRegex(ci, r"(?s)github\.ref_type == 'tag'.*?manifest\.json")
+
+    def test_readme_links_badge_and_preview_png(self):
+        with open(os.path.join(REPO_ROOT, "README.md"), "r", encoding="utf-8") as f:
+            readme = f.read()
+
+        # Native CI badge pinned to ?branch=master.
+        self.assertIn("actions/workflows/ci.yml/badge.svg?branch=master", readme)
+
+        # Build valid GFM heading slugs to verify internal `#anchor` links.
+        heading_slugs = set()
+        for line in readme.splitlines():
+            hm = re.match(r"^#{1,6}\s+(.*)$", line)
+            if hm:
+                slug = re.sub(r"[^a-z0-9 -]", "", hm.group(1).strip().lower()).replace(" ", "-")
+                heading_slugs.add(slug)
+
+        # Collect all Markdown links/images and HTML <img src="...">.
+        md_targets = re.findall(r"!?\[[^\]]*\]\(([^)\s]+)", readme)
+        html_imgs = re.findall(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']', readme, re.I)
+        all_targets = md_targets + html_imgs
+        self.assertIn("docs/preview.png", all_targets, "README.md must reference docs/preview.png")
+
+        real_root = os.path.realpath(REPO_ROOT)
+        anchor_checked = 0
+        for target in all_targets:
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            if target.startswith("#"):
+                anchor_checked += 1
+                self.assertIn(target[1:], heading_slugs, f"broken README internal anchor: {target}")
+                continue
+            rel = target.split("#", 1)[0].split("?", 1)[0]
+            if not rel:
+                continue
+            full = os.path.join(REPO_ROOT, rel)
+            self.assertFalse(os.path.islink(full), f"README links to symlink: {rel}")
+            self.assertTrue(os.path.isfile(full), f"README local link missing: {rel}")
+            self.assertEqual(os.path.commonpath([real_root, os.path.realpath(full)]), real_root)
+        self.assertGreaterEqual(anchor_checked, 10)
+
+        # Validate docs/preview.png binary integrity, dimensions, zlib stream, & zero ancillary metadata chunks.
+        png_path = os.path.join(REPO_ROOT, "docs", "preview.png")
+        self.assertTrue(os.path.isfile(png_path) and not os.path.islink(png_path))
+        size = os.path.getsize(png_path)
+        self.assertGreater(size, 1024)
+        self.assertLessEqual(size, 80 * 1024, f"docs/preview.png too large for plugin clones: {size} bytes")
+
+        with open(png_path, "rb") as f:
+            raw = f.read()
+        self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n", "invalid PNG magic bytes")
+        allowed_chunks = {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"cHRM"}
+        pos = 8
+        chunk_idx = 0
+        idat_parts = []
+        saw_ihdr = False
+        saw_iend = False
+        while pos < len(raw):
+            self.assertLessEqual(pos + 12, len(raw), "truncated PNG chunk")
+            length = struct.unpack(">I", raw[pos:pos + 4])[0]
+            ctype = raw[pos + 4:pos + 8]
+            cdata_end = pos + 8 + length
+            self.assertLessEqual(cdata_end + 4, len(raw), f"truncated PNG chunk data for {ctype!r}")
+            cdata = raw[pos + 8:cdata_end]
+            crc = struct.unpack(">I", raw[cdata_end:cdata_end + 4])[0]
+            self.assertEqual(zlib.crc32(ctype + cdata) & 0xFFFFFFFF, crc, f"PNG CRC mismatch in {ctype!r}")
+            self.assertIn(ctype, allowed_chunks, f"disallowed PNG metadata/ancillary chunk {ctype!r} in docs/preview.png")
+            if chunk_idx == 0:
+                self.assertEqual(ctype, b"IHDR", "first PNG chunk must be IHDR")
+                self.assertEqual(length, 13, "IHDR length must be 13")
+                w, h = struct.unpack(">II", cdata[:8])
+                self.assertGreater(w, 0)
+                self.assertGreater(h, 0)
+                saw_ihdr = True
+            elif ctype == b"IDAT":
+                idat_parts.append(cdata)
+            pos = cdata_end + 4
+            chunk_idx += 1
+            if ctype == b"IEND":
+                self.assertEqual(length, 0, "IEND chunk must have length 0")
+                saw_iend = True
+                self.assertEqual(pos, len(raw), "trailing bytes after PNG IEND")
+                break
+        self.assertTrue(saw_ihdr and idat_parts and saw_iend, "incomplete PNG structure")
+        self.assertGreater(len(zlib.decompress(b"".join(idat_parts))), 0)
+
+        # README ## Files documents key repo files, workflows, preview, QML tabs/bits, and scripts.
+        files_sec = readme.split("## Files", 1)[1]
+        for expected in (
+            ".github/workflows/ci.yml",
+            ".github/dependabot.yml",
+            "docs/preview.png",
+            "manifest.json",
+            "Ops.qml",
+            "lib.js",
+            "install.sh",
+            "uninstall.sh",
+            "tests/test_slopops.py",
+        ):
+            self.assertIn(expected, files_sec, f"README ## Files missing {expected}")
+        for sub in ("bits", "tabs"):
+            for name in sorted(os.listdir(os.path.join(REPO_ROOT, sub))):
+                if name.endswith(".qml"):
+                    self.assertIn(name, files_sec, f"README ## Files missing {sub}/{name}")
+        for name in list_repo_scripts():
+            self.assertIn(name, files_sec, f"README ## Files missing scripts/{name}")
 
     def test_static_qml_regression_checks(self):
         qml_files = [os.path.join(REPO_ROOT, "Ops.qml")]
@@ -1460,9 +1973,26 @@ class TestParityAndQmlSafety(unittest.TestCase):
 
     def test_headless_quickshell_runtime(self):
         qs_bin = shutil.which("quickshell")
-        omarchy_shell = os.path.join(os.environ.get("OMARCHY_PATH", os.path.expanduser("~/omarchy")), "shell")
-        if not qs_bin or not os.path.isdir(omarchy_shell):
+        omarchy_candidates = [
+            os.environ.get("OMARCHY_PATH", "").strip(),
+            os.path.expanduser("~/omarchy"),
+            os.path.expanduser("~/.local/share/omarchy"),
+            "/usr/share/omarchy",
+        ]
+        omarchy_shell = next(
+            (os.path.join(base, "shell") for base in omarchy_candidates if base and os.path.isdir(os.path.join(base, "shell"))),
+            "",
+        )
+        if not qs_bin or not omarchy_shell:
+            if os.environ.get("SLOPOPS_REQUIRE_QUICKSHELL") == "1":
+                self.fail("quickshell and OMARCHY_PATH/shell are required when SLOPOPS_REQUIRE_QUICKSHELL=1")
             self.skipTest("quickshell or OMARCHY_PATH/shell unavailable")
+
+        with open(os.path.join(REPO_ROOT, "manifest.json"), "r", encoding="utf-8") as f:
+            manifest_defaults = dict(json.load(f)["barWidget"]["defaults"])
+        manifest_defaults["sentryOrg"] = "acme"
+        manifest_defaults["issueRepo"] = "owner/repo"
+        live_cfg_json = json.dumps(manifest_defaults)
 
         with tempfile.TemporaryDirectory() as td:
             cfg = os.path.join(td, "config")
@@ -1491,17 +2021,7 @@ ShellRoot {{
       property var commands: []
       function run(c) {{ commands.push(c) }}
     }}
-    property var liveCfg: ({{
-      refreshSeconds: 90,
-      fleetPorts: "22,5900",
-      t3Port: 3773,
-      vercelTeamId: "",
-      sentryOrg: "acme",
-      sentryUrl: "",
-      posthogUrl: "",
-      issueRepo: "owner/repo",
-      ghOwner: ""
-    }})
+    property var liveCfg: ({live_cfg_json})
 
     Bits.StatusLight {{ id: sl; status: "ok"; tooltipText: "ts: online" }}
     Bits.LineRow {{ id: lr; width: 400; title: "<img src=\\"https://example.invalid/x\\">"; sub: "<b>sub</b>"; meta: "1k" }}
@@ -1509,7 +2029,10 @@ ShellRoot {{
     Tabs.FleetTab {{
       id: fleet
       width: 600; height: 400; cfg: host.liveCfg; bar: host.mockBar; popupOpen: false
-      peers: [{{ name: "devbox", ip: "100.64.0.1", online: true, self: true, t3: "ok", active: 1, projectCount: 2, services: {{ "22": true, "5900": false }} }}]
+      peers: [
+        {{ name: "devbox", ip: "100.64.0.1", online: true, self: true, t3: "ok", active: 1, projectCount: 2, services: {{ "22": true, "5900": false }} }},
+        {{ name: "workstation-long-name", ip: "fd7a:115c:a1e0::1234:5678", online: true, self: true, t3: "ok", active: 2, projectCount: 4, services: {{ "22": true, "5900": true }} }}
+      ]
     }}
     Tabs.DeploymentsTab {{
       id: deploys
@@ -1591,6 +2114,12 @@ ShellRoot {{
       if (sentry.err.indexOf("Set issueRepo") === -1) fail("sentry missing issueRepo not surfaced")
       if (host.mockBar.commands.length === 0 || host.mockBar.commands[0].indexOf("--app-name Ops") === -1) fail("sentry missing issueRepo notify fallback missing --app-name Ops")
 
+      // Verify Ops.qml compiles cleanly (offscreen QPA lacks Wayland PanelWindow backend only).
+      var opsComp = Qt.createComponent("slopops_under_test/Ops.qml")
+      if (opsComp.status !== Component.Ready && opsComp.errorString().indexOf("No PanelWindow backend loaded") === -1) {{
+        fail("Ops.qml failed to compile: " + opsComp.errorString())
+      }}
+
       // Verify every instantiated Text descendant uses Text.PlainText.
       var stack = [host]
       var textCount = 0
@@ -1613,7 +2142,16 @@ ShellRoot {{
             with open(os.path.join(cfg, "shell.qml"), "w", encoding="utf-8") as f:
                 f.write(shell_qml)
 
-            env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QT_QPA_PLATFORMTHEME="", QT_STYLE_OVERRIDE="")
+            env = make_clean_env(td, {
+                "QT_QPA_PLATFORM": "offscreen",
+                "QT_QUICK_BACKEND": "software",
+                "QT_QPA_PLATFORMTHEME": "",
+                "QT_STYLE_OVERRIDE": "",
+                "WAYLAND_DISPLAY": None,
+                "DISPLAY": None,
+                "HYPRLAND_INSTANCE_SIGNATURE": None,
+                "DBUS_SESSION_BUS_ADDRESS": None,
+            })
             r = subprocess.run(
                 [qs_bin, "-p", cfg, "--no-color"],
                 env=env,
