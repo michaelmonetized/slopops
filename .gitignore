@@ -1,1 +1,8 @@
-secrets.env
+*.env
+!secrets.env.example
+t3-mcp-token
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store

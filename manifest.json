@@ -3,8 +3,11 @@
   "id": "slopops",
   "name": "SlopOps",
   "version": "0.1.0",
-  "author": "michael",
-  "description": "Multi-service ops panel: tailnet fleet, Vercel deploys, Sentry errors, PostHog traffic, GitHub issues",
+  "author": "Michael C. Hurley (michaelmonetized)",
+  "license": "MIT",
+  "homepage": "https://github.com/michaelmonetized/slopops",
+  "repository": "https://github.com/michaelmonetized/slopops",
+  "description": "Omarchy (Quickshell) ops bar widget: Tailscale fleet, Vercel deploys, Sentry errors, PostHog traffic, and GitHub issues",
   "kinds": [
     "bar-widget"
   ],
@@ -12,9 +15,18 @@
     "barWidget": "Ops.qml"
   },
   "barWidget": {
-    "displayName": "Ops panel",
-    "description": "Fleet / deployments / sentry / traffic / issues in one tabbed popup",
+    "displayName": "SlopOps",
+    "description": "Tailscale fleet, Vercel deploys, Sentry errors, PostHog traffic, and GitHub issues in one tabbed popup",
     "category": "Monitoring",
+    "aliases": [
+      "ops",
+      "ops panel",
+      "tailscale",
+      "vercel",
+      "sentry",
+      "posthog",
+      "github"
+    ],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
@@ -23,15 +35,17 @@
       "t3Port": 3773,
       "vercelTeamId": "",
       "sentryOrg": "",
-      "sentryUrl": "https://sentry.io",
-      "posthogUrl": "https://us.posthog.com",
+      "sentryUrl": "",
+      "posthogUrl": "",
       "issueRepo": "",
       "ghOwner": ""
     },
     "schema": [
       {
         "key": "refreshSeconds",
-        "type": "number",
+        "type": "integer",
+        "min": 30,
+        "max": 86400,
         "label": "Refresh interval (seconds)"
       },
       {
@@ -41,8 +55,9 @@
       },
       {
         "key": "t3Port",
-        "type": "number",
-        "label": "t3 serve port (0 disables the t3 light)"
+        "type": "integer",
+        "min": 0,
+        "label": "T3 Code status probe (0 disables; non-zero enables)"
       },
       {
         "key": "vercelTeamId",
@@ -57,12 +72,12 @@
       {
         "key": "sentryUrl",
         "type": "string",
-        "label": "Sentry base URL"
+        "label": "Sentry base URL (blank = SENTRY_URL or https://sentry.io)"
       },
       {
         "key": "posthogUrl",
         "type": "string",
-        "label": "PostHog base URL"
+        "label": "PostHog base URL (blank = POSTHOG_URL or https://us.posthog.com)"
       },
       {
         "key": "issueRepo",

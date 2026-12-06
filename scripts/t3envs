@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """t3envs: your T3 Code environments across the tailnet, live, plus a quick shell.
 
+Usage:
   t3envs list [--json] [--ports 22,5900] [--no-mint] [--no-t3]
-  t3envs shell NAME [PROJECT]     ssh in (cd to a T3 project's workspace when given)
-  t3envs open NAME [PROJECT]      same, in a new terminal window (used by the bar)
+  t3envs shell [--no-mint] [--] NAME [PROJECT]
+  t3envs open  [--no-mint] [--] NAME [PROJECT]
+  t3envs -h | --help
 
 Machines come from `tailscale status --json`. Each online machine is asked,
 over `ssh -o BatchMode=yes` (or locally for this machine), for its T3 Code
@@ -16,11 +18,13 @@ call runs on the machine itself; nothing new is exposed on the network.
 The credential lives on each machine in ~/.config/slopops/t3-mcp-token (0600).
 When missing or rejected it is minted once with
   t3 auth session issue --scope orchestration:read --subject mcp-client --ttl 90d --token-only
-unless --no-mint is given (then the row says "needs credential").
+unless --no-mint or T3ENVS_NO_MINT=1 is set (then the row says "needs credential").
 """
 
+import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -29,18 +33,57 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 ACTIVE = ["preparing", "queued", "starting", "running", "waiting"]
-SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=5",
-            "-o", "ServerAliveCountMax=2"]
-SKIP_OS = {"iOS", "android", "tvOS"}
+SSH_OPTS = [
+    "-T",
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=4",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=2",
+    "-o", "ForwardAgent=no",
+    "-o", "ForwardX11=no",
+    "-o", "ClearAllForwardings=yes",
+]
+SKIP_OS = {"ios", "android", "tvos"}
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
+REMOTE_ALLOWED_KEYS = frozenset({
+    "t3",
+    "error",
+    "origin",
+    "label",
+    "version",
+    "environmentId",
+    "platform",
+    "projects",
+    "projectCount",
+    "active",
+})
 
 # Runs ON the target machine (python3 -, stdin). Standard library only.
 PROBE = r'''
-import json, os, shutil, subprocess, sys, urllib.request, urllib.error
+import json, os, shutil, socket, stat, subprocess, sys, time, urllib.parse, urllib.request, urllib.error
 mint = sys.argv[1:2] == ["1"]
+deadline = time.monotonic() + 18.0
+MAX_BYTES = 5 * 1024 * 1024
+MAX_PAGES = 5
+MAX_THREAD_PROJECTS = 60
 home = os.environ.get("T3CODE_HOME") or os.path.expanduser("~/.t3")
 out = {"t3": "absent"}
 def done():
     print(json.dumps(out)); sys.exit(0)
+def remaining(cap):
+    rem = deadline - time.monotonic()
+    return max(0.5, min(cap, rem)) if rem > 0.2 else 0.0
+def is_loopback_origin(u):
+    if not u or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in u):
+        return False
+    try:
+        p = urllib.parse.urlsplit(u)
+        _ = p.port
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https") or p.username is not None or p.password is not None:
+        return False
+    return (p.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
 t3 = None
 for c in (shutil.which("t3"), os.path.expanduser("~/.local/bin/t3"), os.path.join(home, "bin", "t3"),
           "/opt/homebrew/bin/t3", "/usr/local/bin/t3"):
@@ -48,58 +91,115 @@ for c in (shutil.which("t3"), os.path.expanduser("~/.local/bin/t3"), os.path.joi
         t3 = c; break
 try:
     with open(os.path.join(home, "userdata", "server-runtime.json")) as f:
-        origin = (json.load(f).get("origin") or "").rstrip("/")
+        rt_data = json.load(f)
+        raw_origin = rt_data.get("origin") if isinstance(rt_data, dict) else ""
+        origin = raw_origin.rstrip("/") if isinstance(raw_origin, str) else ""
 except (OSError, ValueError):
     origin = ""
 if not origin:
     out["t3"] = "down" if t3 else "absent"
     out["error"] = "no running T3 server" if t3 else "T3 Code not installed"
     done()
+if not is_loopback_origin(origin):
+    out["t3"] = "down"
+    out["error"] = "non-loopback T3 origin refused"
+    done()
 out["origin"] = origin
 tokdir = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "slopops")
 tokfile = os.path.join(tokdir, "t3-mcp-token")
 def read_token():
+    fd = -1
     try:
-        with open(tokfile) as f:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tokfile, flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "r") as f:
+            fd = -1
             return f.read().strip() or None
     except OSError:
         return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 def mint_token():
     if not (mint and t3):
+        return None
+    t_left = remaining(15.0)
+    if t_left <= 0:
         return None
     try:
         r = subprocess.run([t3, "auth", "session", "issue", "--scope", "orchestration:read",
                             "--subject", "mcp-client", "--label", "slopops fleet", "--ttl", "90d",
-                            "--token-only"], capture_output=True, text=True, timeout=60)
+                            "--token-only"], capture_output=True, text=True, timeout=t_left)
     except (OSError, subprocess.SubprocessError):
         return None
     lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
     if r.returncode != 0 or not lines:
         return None
-    os.makedirs(tokdir, mode=0o700, exist_ok=True)
-    fd = os.open(tokfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(lines[-1] + "\n")
-    return lines[-1]
+    tmp = os.path.join(tokdir, ".t3-mcp-token.tmp.%d.%d" % (os.getpid(), time.monotonic_ns()))
+    fd = -1
+    try:
+        parent = os.path.dirname(tokdir)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.lexists(tokdir):
+            st = os.lstat(tokdir)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                return None
+            os.chmod(tokdir, 0o700)
+        else:
+            os.mkdir(tokdir, 0o700)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w") as f:
+            fd = -1
+            f.write(lines[-1] + "\n")
+        os.replace(tmp, tokfile)
+        return lines[-1]
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        return None
 class Unauthorized(Exception):
     pass
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, "redirects disabled", headers, fp)
 class Mcp:
     def __init__(self, token):
         self.token, self.sid, self.n = token, None, 0
+        self.opener = urllib.request.build_opener(NoRedirect)
     def post(self, body):
+        t_left = remaining(8.0)
+        if t_left <= 0:
+            raise TimeoutError("probe deadline exceeded")
         h = {"authorization": "Bearer " + self.token, "content-type": "application/json",
              "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18"}
         if self.sid:
             h["mcp-session-id"] = self.sid
         try:
-            r = urllib.request.urlopen(urllib.request.Request(origin + "/mcp", json.dumps(body).encode(), h), timeout=8)
+            r = self.opener.open(urllib.request.Request(origin + "/mcp", json.dumps(body).encode(), h), timeout=t_left)
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise Unauthorized()
             raise
         with r:
             self.sid = r.headers.get("mcp-session-id") or self.sid
-            raw = r.read().decode("utf-8", "replace")
+            raw_bytes = r.read(MAX_BYTES + 1)
+            if len(raw_bytes) > MAX_BYTES:
+                raise RuntimeError("MCP response too large")
+            raw = raw_bytes.decode("utf-8", "replace")
             if not raw.strip():
                 return None
             if r.headers.get("content-type", "").startswith("text/event-stream"):
@@ -129,19 +229,31 @@ def probe(token):
     env = mcp.call("t3_environment_read", {})
     out.update({"label": env.get("label"), "version": env.get("serverVersion"),
                 "environmentId": env.get("environmentId"), "platform": env.get("platform")})
-    projects, cursor = [], None
-    while True:
+    projects, cursor, seen_cursors = [], None, set()
+    for _ in range(MAX_PAGES):
+        if remaining(1.0) <= 0:
+            break
         a = {"limit": 100}
         if cursor is not None:
             a["cursor"] = cursor
         page = mcp.call("t3_project_list", a)
         projects += [p for p in page.get("projects", []) if not p.get("deletedAt")]
         cursor = page.get("nextCursor")
-        if cursor is None:
+        if cursor is None or cursor in seen_cursors:
             break
+        seen_cursors.add(cursor)
     active, rows = 0, []
-    for p in projects:
-        n = mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1}).get("total", 0)
+    for p in projects[:MAX_THREAD_PROJECTS]:
+        if remaining(1.0) <= 0:
+            break
+        try:
+            n = mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1}).get("total", 0)
+        except (TimeoutError, socket.timeout):
+            break
+        except urllib.error.URLError as ue:
+            if isinstance(ue.reason, (TimeoutError, socket.timeout)):
+                break
+            raise
         active += n
         rows.append({"id": p["id"], "title": p.get("title") or "", "root": p.get("workspaceRoot") or "", "active": n})
     rows.sort(key=lambda r: (-r["active"], r["title"].lower()))
@@ -149,7 +261,7 @@ def probe(token):
 ACTIVE = __ACTIVE__
 token = read_token() or mint_token()
 if not token:
-    out["t3"] = "auth"; out["error"] = "needs credential (run: t3envs list on this machine, or allow minting)"
+    out["t3"] = "auth"; out["error"] = "needs credential (run: scripts/t3envs list on this machine, or allow minting)"
     done()
 try:
     try:
@@ -163,7 +275,10 @@ try:
 except Unauthorized:
     out["t3"] = "auth"; out["error"] = "T3 rejected the credential"
 except Exception as e:
-    out["t3"] = "down"; out["error"] = (str(e) or e.__class__.__name__)[:200]
+    err_s = (str(e) or e.__class__.__name__)
+    if token:
+        err_s = err_s.replace(token, "[redacted]")
+    out["t3"] = "down"; out["error"] = err_s[:200]
 done()
 '''.replace("__ACTIVE__", json.dumps(ACTIVE))
 
@@ -173,9 +288,24 @@ done()
 PROBE_JS = r'''
 const fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process");
 const mint = process.argv[2] === "1";
+const deadline = Date.now() + 18000;
+const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_PAGES = 5;
+const MAX_THREAD_PROJECTS = 60;
 const home = process.env.T3CODE_HOME || path.join(os.homedir(), ".t3");
 const out = { t3: "absent" };
 const done = () => { console.log(JSON.stringify(out)); process.exit(0); };
+const remaining = (capMs) => { const rem = deadline - Date.now(); return rem > 200 ? Math.max(500, Math.min(capMs, rem)) : 0; };
+const isLoopbackOrigin = (u) => {
+  if (!u || /[\x00-\x20\x7f]/.test(u)) return false;
+  try {
+    const p = new URL(u);
+    if (p.protocol !== "http:" && p.protocol !== "https:") return false;
+    if (p.username || p.password) return false;
+    const h = (p.hostname || "").toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch { return false; }
+};
 const ACTIVE = __ACTIVE__;
 const exe = (p) => { try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; } };
 const t3 = [...(process.env.PATH || "").split(":").map((d) => path.join(d, "t3")),
@@ -184,29 +314,59 @@ let origin = "";
 try { origin = (JSON.parse(fs.readFileSync(path.join(home, "userdata/server-runtime.json"), "utf8")).origin || "").replace(/\/$/, ""); } catch {}
 const tokdir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "slopops");
 const tokfile = path.join(tokdir, "t3-mcp-token");
-const readToken = () => { try { return fs.readFileSync(tokfile, "utf8").trim() || null; } catch { return null; } };
+const readToken = () => {
+  try {
+    const st = fs.lstatSync(tokfile);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    return fs.readFileSync(tokfile, "utf8").trim() || null;
+  } catch { return null; }
+};
 const mintToken = () => {
   if (!(mint && t3)) return null;
+  const tLeft = remaining(15000);
+  if (tLeft <= 0) return null;
   const r = cp.spawnSync(t3, ["auth", "session", "issue", "--scope", "orchestration:read", "--subject", "mcp-client",
-    "--label", "slopops fleet", "--ttl", "90d", "--token-only"], { encoding: "utf8", timeout: 60000 });
+    "--label", "slopops fleet", "--ttl", "90d", "--token-only"], { encoding: "utf8", timeout: tLeft });
   const lines = (r.stdout || "").split("\n").map((l) => l.trim()).filter(Boolean);
   if (r.status !== 0 || !lines.length) return null;
-  fs.mkdirSync(tokdir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(tokfile, lines[lines.length - 1] + "\n", { mode: 0o600 });
-  return lines[lines.length - 1];
+  const tmp = path.join(tokdir, ".t3-mcp-token.tmp." + process.pid + "." + Date.now());
+  try {
+    const parent = path.dirname(tokdir);
+    if (parent) fs.mkdirSync(parent, { recursive: true });
+    let st = null;
+    try { st = fs.lstatSync(tokdir); } catch (e) { if (e && e.code !== "ENOENT") return null; }
+    if (st) {
+      if (!st.isDirectory() || st.isSymbolicLink()) return null;
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
+      fs.chmodSync(tokdir, 0o700);
+    } else {
+      fs.mkdirSync(tokdir, { mode: 0o700 });
+    }
+    fs.writeFileSync(tmp, lines[lines.length - 1] + "\n", { mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, tokfile);
+    return lines[lines.length - 1];
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+    return null;
+  }
 };
 class Unauthorized extends Error {}
 async function probe(token) {
   let sid = null, n = 0;
   const post = async (body) => {
+    const tLeft = remaining(8000);
+    if (tLeft <= 0) throw new Error("probe deadline exceeded");
     const h = { authorization: "Bearer " + token, "content-type": "application/json",
       accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18" };
     if (sid) h["mcp-session-id"] = sid;
-    const r = await fetch(origin + "/mcp", { method: "POST", headers: h, body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+    const r = await fetch(origin + "/mcp", { method: "POST", headers: h, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(tLeft) });
     if (r.status === 401) throw new Unauthorized();
     if (!r.ok && r.status !== 202) throw new Error("HTTP " + r.status);
     sid = r.headers.get("mcp-session-id") || sid;
+    const cl = r.headers.get("content-length");
+    if (cl && /^\d+$/.test(cl.trim()) && Number(cl.trim()) > MAX_BYTES) throw new Error("MCP response too large");
     const raw = await r.text();
+    if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw new Error("MCP response too large");
     if (!raw.trim()) return null;
     if ((r.headers.get("content-type") || "").startsWith("text/event-stream")) {
       for (const line of raw.split("\n")) if (line.startsWith("data:")) { const m = JSON.parse(line.slice(5)); if ("id" in m) return m; }
@@ -228,18 +388,27 @@ async function probe(token) {
   await post({ jsonrpc: "2.0", method: "notifications/initialized" });
   const env = await call("t3_environment_read", {});
   Object.assign(out, { label: env.label, version: env.serverVersion, environmentId: env.environmentId, platform: env.platform });
-  let projects = [], cursor = null;
-  for (;;) {
+  let projects = [], cursor = null; const seenCursors = new Set();
+  for (let i = 0; i < MAX_PAGES; i++) {
+    if (remaining(1000) <= 0) break;
     const a = { limit: 100 };
     if (cursor !== null && cursor !== undefined) a.cursor = cursor;
     const page = await call("t3_project_list", a);
     projects = projects.concat((page.projects || []).filter((p) => !p.deletedAt));
     cursor = page.nextCursor;
-    if (cursor === null || cursor === undefined) break;
+    if (cursor === null || cursor === undefined || seenCursors.has(cursor)) break;
+    seenCursors.add(cursor);
   }
   let active = 0; const rows = [];
-  for (const p of projects) {
-    const t = await call("t3_thread_list", { projectId: p.id, statuses: ACTIVE, settled: false, limit: 1 });
+  for (const p of projects.slice(0, MAX_THREAD_PROJECTS)) {
+    if (remaining(1000) <= 0) break;
+    let t;
+    try {
+      t = await call("t3_thread_list", { projectId: p.id, statuses: ACTIVE, settled: false, limit: 1 });
+    } catch (e) {
+      if (e && (e.name === "TimeoutError" || e.name === "AbortError" || String(e.message || "").includes("deadline"))) break;
+      throw e;
+    }
     const k = t.total || 0; active += k;
     rows.push({ id: p.id, title: p.title || "", root: p.workspaceRoot || "", active: k });
   }
@@ -248,9 +417,10 @@ async function probe(token) {
 }
 (async () => {
   if (!origin) { out.t3 = t3 ? "down" : "absent"; out.error = t3 ? "no running T3 server" : "T3 Code not installed"; done(); }
+  if (!isLoopbackOrigin(origin)) { out.t3 = "down"; out.error = "non-loopback T3 origin refused"; done(); }
   out.origin = origin;
   let token = readToken() || mintToken();
-  if (!token) { out.t3 = "auth"; out.error = "needs credential (run: t3envs list on this machine, or allow minting)"; done(); }
+  if (!token) { out.t3 = "auth"; out.error = "needs credential (run: scripts/t3envs list on this machine, or allow minting)"; done(); }
   try {
     try { await probe(token); }
     catch (e) {
@@ -261,14 +431,18 @@ async function probe(token) {
     }
   } catch (e) {
     if (e instanceof Unauthorized) { out.t3 = "auth"; out.error = "T3 rejected the credential"; }
-    else { out.t3 = "down"; out.error = String((e && e.message) || e).slice(0, 200); }
+    else {
+      let msg = String((e && e.message) || e);
+      if (token) msg = msg.split(token).join("[redacted]");
+      out.t3 = "down"; out.error = msg.slice(0, 200);
+    }
   }
   done();
 })();
 '''.replace("__ACTIVE__", json.dumps(ACTIVE))
 
 # Pick an interpreter on the target. Exit 97 = no usable python3 (try node), 98 = neither.
-PY_LAUNCH = 'python3 -c 1 >/dev/null 2>&1 || exit 97; exec python3 - %s'
+PY_LAUNCH = 'python3 -c 1 >/dev/null 2>&1 || exit 97; exec python3 -B - %s'
 JS_LAUNCH = ('for n in node /opt/homebrew/bin/node /usr/local/bin/node; do '
              'if command -v "$n" >/dev/null 2>&1; then exec "$n" - %s; fi; done; exit 98')
 
@@ -280,20 +454,68 @@ def local_python():
     return shutil.which("python3") or "/usr/bin/python3"
 
 
+def valid_ip(value):
+    try:
+        ipaddress.ip_address(str(value or "").strip())
+        return True
+    except ValueError:
+        return False
+
+
+def valid_ssh_target(value):
+    s = str(value or "").strip()
+    if not s:
+        return False
+    if valid_ip(s):
+        return True
+    return bool(HOST_RE.fullmatch(s))
+
+
+def parse_ports(csv_str):
+    ports = []
+    seen = set()
+    for raw in str(csv_str or "").split(","):
+        p = raw.strip()
+        if not p:
+            continue
+        if p.isascii() and p.isdigit():
+            n = int(p)
+            if 1 <= n <= 65535 and n not in seen:
+                seen.add(n)
+                ports.append(n)
+    return ports
+
+
 def tailnet():
     tailscale = shutil.which("tailscale")
     if not tailscale:
         return None, "tailscale not on PATH"
     try:
         raw = subprocess.run([tailscale, "status", "--json"], capture_output=True, text=True, timeout=10)
-        data = json.loads(raw.stdout or "{}")
     except Exception as e:
         return None, "tailscale status failed: %s" % e
+    if raw.returncode != 0:
+        err = (raw.stderr.strip().splitlines() or [f"exit {raw.returncode}"])[-1]
+        return None, "tailscale status failed: %s" % err
+    try:
+        data = json.loads(raw.stdout or "")
+    except ValueError:
+        return None, "tailscale status returned invalid JSON"
+    if not isinstance(data, dict):
+        return None, "tailscale status returned unexpected format"
+
+    backend_state = data.get("BackendState")
+    if backend_state and backend_state != "Running":
+        return None, "tailscale is %s" % backend_state
+
     self_node = data.get("Self") or {}
+    peers_map = data.get("Peer") or {}
     nodes, seen = [], set()
-    for d in [self_node] + list((data.get("Peer") or {}).values()):
+    for d in [self_node] + list(peers_map.values()):
+        if not isinstance(d, dict) or not d:
+            continue
         nid = d.get("ID", "")
-        if not d or nid in seen or d.get("OS") in SKIP_OS:
+        if nid in seen or str(d.get("OS") or "").lower() in SKIP_OS:
             continue
         seen.add(nid)
         ips = d.get("TailscaleIPs") or []
@@ -317,62 +539,91 @@ def port_open(ip, port):
 
 
 def ssh_targets(node):
-    """Name first (matches ~/.ssh/config Host entries), then the tailnet IP.
-
-    A Host entry pinned to a stale LAN address is common; the tailnet IP still
-    works when that happens.
-    """
+    """Name first (matches ~/.ssh/config Host entries), then the tailnet IP."""
     out = []
-    for t in (node["name"], node["ip"]):
-        if t and t not in out:
-            out.append(t)
+    for candidate in (node.get("name"), node.get("ip")):
+        if valid_ssh_target(candidate) and candidate not in out:
+            out.append(candidate)
     return out
 
 
 def reachable_target(node):
-    for target in ssh_targets(node):
+    targets = ssh_targets(node)
+    if not targets:
+        raise SystemExit("t3envs: no valid SSH target for %r" % (node.get("name") or "?"))
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return targets[0]
+    for target in targets:
         try:
-            r = subprocess.run(["ssh", *SSH_OPTS, target, "true"], capture_output=True, timeout=10)
-        except subprocess.TimeoutExpired:
+            r = subprocess.run([ssh_bin, *SSH_OPTS, "--", target, "true"], capture_output=True, timeout=10)
+        except (subprocess.TimeoutExpired, OSError):
             continue
         if r.returncode == 0:
             return target
-    return ssh_targets(node)[0]
+    return targets[0]
 
 
 def run_probe(node, mint):
     args = ["1" if mint else "0"]
     if node["self"]:
-        attempts = [(None, [local_python(), "-", *args])]
+        attempts = [(None, [local_python(), "-B", "-", *args])]
     else:
-        attempts = [(t, ["ssh", *SSH_OPTS, t, PY_LAUNCH % args[0]]) for t in ssh_targets(node)]
+        ssh_bin = shutil.which("ssh")
+        if not ssh_bin:
+            return {"ssh": False, "t3": "unreachable", "error": "ssh not on PATH"}
+        targets = ssh_targets(node)
+        if not targets:
+            return {"ssh": False, "t3": "unreachable", "error": "no valid SSH target"}
+        attempts = [(t, [ssh_bin, *SSH_OPTS, "--", t, PY_LAUNCH % args[0]]) for t in targets]
+
     r, target, msg = None, None, "ssh failed"
     for target, cmd in attempts:
         try:
             r = subprocess.run(cmd, input=PROBE, capture_output=True, text=True, timeout=25)
             if r.returncode == 97 and target is not None:
-                cmd = ["ssh", *SSH_OPTS, target, JS_LAUNCH % args[0]]
+                ssh_bin = cmd[0]
+                cmd = [ssh_bin, *SSH_OPTS, "--", target, JS_LAUNCH % args[0]]
                 r = subprocess.run(cmd, input=PROBE_JS, capture_output=True, text=True, timeout=25)
                 if r.returncode == 98:
                     return {"ssh": True, "sshTarget": target, "t3": "down",
                             "error": "neither python3 nor node works on this machine"}
         except subprocess.TimeoutExpired:
-            r, msg = None, "probe timed out"
-            continue
+            # Do not retry 2nd SSH target after a post-connect probe timeout.
+            return {"ssh": target is None, "t3": "down", "error": "probe timed out"}
+        except OSError as e:
+            return {"ssh": False, "t3": "unreachable", "error": str(e)[:200]}
         if r.returncode == 255 and target is not None:
             msg = (r.stderr.strip().splitlines() or ["ssh failed"])[-1]
             r = None
             continue
         break
+
     if r is None:
         return {"ssh": False, "t3": "unreachable", "error": msg[:200]}
-    lines = [l for l in r.stdout.splitlines() if l.startswith("{")]
-    if not lines:
+
+    lines = [l for l in (r.stdout or "").splitlines() if l.lstrip().startswith("{")]
+    parsed = None
+    for line in reversed(lines):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            parsed = obj
+            break
+
+    if parsed is None:
         err = (r.stderr.strip().splitlines() or ["no output"])[-1]
         if "python3" in err and ("not found" in err or "No such file" in err):
             err = "python3 not available on this machine"
-        return {"ssh": True, "t3": "down", "error": err[:200]}
-    res = json.loads(lines[-1])
+        res = {"ssh": True, "t3": "down", "error": err[:200]}
+        if target is not None:
+            res["sshTarget"] = target
+        return res
+
+    # Strict allowlist for remote probe JSON before attaching local-only ssh/sshTarget.
+    res = {k: v for k, v in parsed.items() if k in REMOTE_ALLOWED_KEYS}
     res["ssh"] = True
     if target is not None:
         res["sshTarget"] = target
@@ -382,21 +633,42 @@ def run_probe(node, mint):
 def collect(ports, mint, t3=True):
     nodes, err = tailnet()
     if nodes is None:
-        return {"error": err, "envs": []}
+        return {"error": err, "envs": [], "peers": []}
 
     def one(node):
         row = dict(node, services={str(p): False for p in ports}, t3="na", ssh=False)
         if not node["online"]:
             return row
-        if node["ip"]:
-            for p in ports:
-                row["services"][str(p)] = port_open(node["ip"], p)
-        if t3:
+
+        do_ports = bool(node["ip"] and ports)
+        if not do_ports and not t3:
+            return row
+
+        if do_ports and t3:
+            with ThreadPoolExecutor(max_workers=min(len(ports) + 1, 8)) as sub:
+                probe_fut = sub.submit(run_probe, node, mint)
+                port_futs = {p: sub.submit(port_open, node["ip"], p) for p in ports}
+                for p, fut in port_futs.items():
+                    row["services"][str(p)] = fut.result()
+                row.update(probe_fut.result())
+        elif do_ports:
+            if len(ports) == 1:
+                row["services"][str(ports[0])] = port_open(node["ip"], ports[0])
+            else:
+                with ThreadPoolExecutor(max_workers=min(len(ports), 8)) as sub:
+                    port_futs = {p: sub.submit(port_open, node["ip"], p) for p in ports}
+                    for p, fut in port_futs.items():
+                        row["services"][str(p)] = fut.result()
+        elif t3:
             row.update(run_probe(node, mint))
         return row
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        envs = list(ex.map(one, nodes))
+    if not ports and not t3:
+        envs = [one(n) for n in nodes]
+    else:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            envs = list(ex.map(one, nodes))
+
     envs.sort(key=lambda r: (not r["self"], not r["online"], r["name"].lower()))
     return {"envs": envs, "peers": envs}  # "peers" kept for older tab code
 
@@ -411,17 +683,24 @@ def status_word(e):
 def print_table(data):
     if data.get("error"):
         print("t3envs: " + data["error"], file=sys.stderr)
-    for e in data["envs"]:
-        name = e["name"] + (" *" if e["self"] else "")
+        return 1
+    envs = data.get("envs") or []
+    if not envs:
+        print("No Tailscale machines found.")
+        return 0
+    print("%-24s %-16s %s" % ("MACHINE", "IP", "STATUS"))
+    for e in envs:
+        name = e["name"] + (" (local)" if e["self"] else "")
         bits = [status_word(e)]
         if e.get("t3") == "ok":
             bits.append("%d running" % e.get("active", 0))
             bits.append("%d projects" % e.get("projectCount", 0))
             if e.get("version"):
-                bits.append(e["version"])
+                bits.append(str(e["version"]))
         elif e.get("error") and e["online"]:
-            bits.append(e["error"])
-        print("%-18s %-16s %s" % (name, e["ip"], " · ".join(bits)))
+            bits.append(str(e["error"]))
+        print("%-24s %-16s %s" % (name, e["ip"], " · ".join(bits)))
+    return 0
 
 
 def find_env(name, data):
@@ -440,50 +719,99 @@ def shell_command(env, project=None, envs_data=None):
                 root = p["root"]
                 break
         if root is None:
-            raise SystemExit("t3envs: no project %r on %s (see t3envs list)" % (project, env["name"]))
+            raise SystemExit(
+                "t3envs: no project %r on %s (see scripts/t3envs list --json)" % (project, env["name"])
+            )
+        if "\x00" in root or "\n" in root or "\r" in root:
+            raise SystemExit("t3envs: refusing unsafe project workspace path")
     if env["self"]:
         if root:
+            if not os.path.isdir(root):
+                raise SystemExit("t3envs: project directory does not exist: %s" % root)
             os.chdir(root)
         return [os.environ.get("SHELL") or "/bin/sh", "-l"]
-    cmd = ["ssh", "-t", env.get("sshTarget") or reachable_target(env)]
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        raise SystemExit("t3envs: ssh not found on PATH")
+    target = env.get("sshTarget")
+    if not valid_ssh_target(target):
+        target = reachable_target(env)
+    cmd = [ssh_bin, "-t", "--", target]
     if root:
-        cmd.append("cd %s && exec \"${SHELL:-/bin/sh}\" -l" % shlex.quote(root))
+        cmd.append('cd -- %s && exec "${SHELL:-/bin/sh}" -l' % shlex.quote(root))
     return cmd
 
 
+def _format_terminal_argv(term, argv):
+    base = os.path.basename(term)
+    if base == "xdg-terminal-exec":
+        return [term, *argv]
+    if base in ("foot", "footclient"):
+        return [term, "--", *argv]
+    return [term, "-e", *argv]
+
+
 def terminal_argv(argv):
-    for launcher in ("xdg-terminal-exec",):
-        if shutil.which(launcher):
-            return [launcher, *argv]
+    if shutil.which("xdg-terminal-exec"):
+        return ["xdg-terminal-exec", *argv]
     term = os.environ.get("TERMINAL")
     if term and shutil.which(term):
-        return [term, "-e", *argv]
+        return _format_terminal_argv(term, argv)
     for term in ("ghostty", "alacritty", "kitty", "foot"):
         if shutil.which(term):
-            return [term, "-e", *argv]
+            return _format_terminal_argv(term, argv)
     raise SystemExit("t3envs: no terminal found (install xdg-terminal-exec or set $TERMINAL)")
 
 
 def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+
     cmd = argv[0] if argv else "list"
+    if cmd not in ("list", "shell", "open"):
+        print("t3envs: unknown command %r (try t3envs --help)" % cmd, file=sys.stderr)
+        return 2
+
     rest = argv[1:]
     ports, mint, as_json, t3 = [], True, False, True
     positional = []
     i = 0
+    end_of_opts = False
     while i < len(rest):
         a = rest[i]
+        if end_of_opts:
+            positional.append(a)
+            i += 1
+            continue
+        if a == "--":
+            end_of_opts = True
+            i += 1
+            continue
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
         if a == "--json":
             as_json = True
         elif a == "--no-mint":
             mint = False
         elif a == "--no-t3":
             t3 = False
-        elif a == "--ports" and i + 1 < len(rest):
-            ports = [int(p) for p in rest[i + 1].split(",") if p.strip().isdigit()]
+        elif a == "--ports":
+            if i + 1 >= len(rest):
+                print("t3envs: --ports requires a value (try t3envs --help)", file=sys.stderr)
+                return 2
+            ports = parse_ports(rest[i + 1])
             i += 1
+        elif a.startswith("--ports="):
+            ports = parse_ports(a.split("=", 1)[1])
+        elif a.startswith("-"):
+            print("t3envs: unknown option %r (try t3envs --help)" % a, file=sys.stderr)
+            return 2
         else:
             positional.append(a)
         i += 1
+
     if os.environ.get("T3ENVS_NO_MINT") == "1":
         mint = False
 
@@ -491,30 +819,37 @@ def main(argv):
         data = collect(ports, mint, t3)
         if as_json:
             print(json.dumps(data))
-        else:
-            print_table(data)
-        return 0
+            return 0
+        return print_table(data)
+
     if cmd in ("shell", "open"):
         if not positional:
-            raise SystemExit("usage: t3envs %s NAME [PROJECT]" % cmd)
+            print("usage: t3envs %s [--no-mint] [--] NAME [PROJECT]" % cmd, file=sys.stderr)
+            return 2
         name, project = positional[0], (positional[1] if len(positional) > 1 else None)
-        if project:
-            data = collect([], mint)
-            env = find_env(name, data)
-        else:
-            nodes, err = tailnet()
-            env = find_env(name, {"envs": nodes or []})
-            if env is None and nodes is None:
-                raise SystemExit("t3envs: " + err)
+        nodes, err = tailnet()
+        if nodes is None:
+            raise SystemExit("t3envs: " + err)
+        env = find_env(name, {"envs": nodes})
         if env is None:
             raise SystemExit("t3envs: no machine named %r on the tailnet" % name)
+        if project:
+            if not env["online"]:
+                raise SystemExit("t3envs: machine %r is offline" % env["name"])
+            env = dict(env)
+            env.update(run_probe(env, mint))
         argv2 = shell_command(env, project)
         if cmd == "open":
-            subprocess.Popen(terminal_argv(argv2), start_new_session=True,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(
+                terminal_argv(argv2),
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             return 0
         os.execvp(argv2[0], argv2)
-    print(__doc__.strip(), file=sys.stderr)
+
     return 2
 
 
