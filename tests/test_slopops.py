@@ -1212,11 +1212,13 @@ class TestInstallUninstall(unittest.TestCase):
                 self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh", "--force"], env=bad_env, capture_output=True).returncode, 0)
 
             # 1. Fresh install
-            # Assert repo-only directories exist before asserting install.sh excludes them (non-vacuous).
+            # Assert repo-only directories/files exist before asserting install.sh excludes them (non-vacuous).
             self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, ".github")))
             self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "docs")))
             self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "tests")))
             self.assertTrue(os.path.isdir(os.path.join(REPO_ROOT, "drafts")))
+            self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, "CONTRIBUTING.md")))
+            self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, "scripts", "ci-local.sh")))
 
             r1 = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env, capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
@@ -1226,8 +1228,9 @@ class TestInstallUninstall(unittest.TestCase):
                 for name in sorted(os.listdir(os.path.join(REPO_ROOT, sub))):
                     if name.endswith(".qml"):
                         self.assertTrue(os.path.isfile(os.path.join(target, sub, name)), f"missing installed {sub}/{name}")
-            for excluded in ("tests", "drafts", "docs", ".github", ".git"):
+            for excluded in ("tests", "drafts", "docs", ".github", ".git", "CONTRIBUTING.md"):
                 self.assertFalse(os.path.exists(os.path.join(target, excluded)), f"install.sh must exclude {excluded}")
+            self.assertFalse(os.path.exists(os.path.join(target, "scripts", "ci-local.sh")), "install.sh must exclude scripts/ci-local.sh")
             self.assertFalse(os.path.exists(os.path.join(target, "scripts", "__pycache__")))
 
             # Dynamic script permission parity: `_*` helpers -> 0644, runnable scripts -> 0755.
@@ -1247,7 +1250,7 @@ class TestInstallUninstall(unittest.TestCase):
 
             # Non-vacuous __pycache__ / *.env / t3-mcp-token exclusion & source-symlink refusal on a temp repo copy.
             repo_copy = os.path.join(td, "repo-copy")
-            shutil.copytree(REPO_ROOT, repo_copy, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+            shutil.copytree(REPO_ROOT, repo_copy, ignore=shutil.ignore_patterns(".git", "__pycache__", "dist"))
             os.makedirs(os.path.join(repo_copy, "scripts", "__pycache__"), exist_ok=True)
             with open(os.path.join(repo_copy, "scripts", "__pycache__", "dummy.pyc"), "wb") as f:
                 f.write(b"fake")
@@ -1460,13 +1463,13 @@ KIND_ENTRYPOINTS = {
 
 
 def list_repo_scripts():
-    """Shared scripts/ inventory matching install.sh & .gitignore exclusions."""
+    """Shared runtime scripts/ inventory matching install.sh & .gitignore exclusions."""
     return [
         name for name in sorted(os.listdir(SCRIPTS_DIR))
         if not name.startswith(".")
         and os.path.isfile(os.path.join(SCRIPTS_DIR, name))
         and not name.endswith((".pyc", ".pyo", ".env"))
-        and name != "t3-mcp-token"
+        and name not in ("t3-mcp-token", "ci-local.sh")
     ]
 
 
@@ -1816,8 +1819,10 @@ console.log("LIB_JS_PASS");
         with open(os.path.join(REPO_ROOT, "README.md"), "r", encoding="utf-8") as f:
             readme = f.read()
 
-        # Native CI badge pinned to ?branch=master.
-        self.assertIn("actions/workflows/ci.yml/badge.svg?branch=master", readme)
+        # GitHub Actions CI badge removed in favor of local CI (scripts/ci-local.sh + CONTRIBUTING.md).
+        self.assertNotIn("actions/workflows/ci.yml/badge.svg", readme)
+        self.assertIn("./scripts/ci-local.sh", readme)
+        self.assertIn("CONTRIBUTING.md", readme)
 
         # Build valid GFM heading slugs to verify internal `#anchor` links.
         heading_slugs = set()
@@ -1901,6 +1906,8 @@ console.log("LIB_JS_PASS");
         for expected in (
             ".github/workflows/ci.yml",
             ".github/dependabot.yml",
+            "CONTRIBUTING.md",
+            "scripts/ci-local.sh",
             "docs/preview.png",
             "manifest.json",
             "Ops.qml",
@@ -2171,6 +2178,146 @@ ShellRoot {{
                 and ("WARN" in ln or "ERROR" in ln or "TypeError" in ln or "ReferenceError" in ln)
             ]
             self.assertEqual(plugin_errs, [], f"unexpected QML warnings/errors: {plugin_errs}")
+
+
+class TestCiLocalScript(unittest.TestCase):
+    """Isolated fixture tests for scripts/ci-local.sh (never recurses on REPO_ROOT)."""
+
+    CI_SCRIPT = os.path.join(SCRIPTS_DIR, "ci-local.sh")
+
+    def make_ci_env(self, td, extra=None):
+        env = make_clean_env(td)
+        for k in list(env.keys()):
+            if k.startswith(("FLEET_CI_", "SLOPOPS_CI_", "SLOPOPS_REQUIRE_")) or k in (
+                "SLOPOPS_SHELLCHECK_STRICT",
+                "_SLOPOPS_CI_ACTIVE_REPO",
+            ):
+                env.pop(k, None)
+        if extra:
+            for k, v in extra.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        return env
+
+    def make_fixture_repo(self, base_dir, version="0.1.0"):
+        os.makedirs(os.path.join(base_dir, "scripts"), exist_ok=True)
+        os.makedirs(os.path.join(base_dir, "tests"), exist_ok=True)
+        manifest = {
+            "schemaVersion": 1,
+            "id": "slopops",
+            "name": "SlopOps",
+            "version": version,
+            "kinds": ["bar-widget"],
+            "entryPoints": {"barWidget": "Ops.qml"},
+        }
+        with open(os.path.join(base_dir, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f)
+        with open(os.path.join(base_dir, "Ops.qml"), "w", encoding="utf-8") as f:
+            f.write("import QtQuick\nItem {\n  id: root\n}\n")
+        write_executable(os.path.join(base_dir, "scripts", "ok.sh"), "#!/usr/bin/env bash\necho ok\n")
+        write_executable(os.path.join(base_dir, "scripts", "tool"), "#!/usr/bin/env python3\nprint('ok')\n")
+        with open(os.path.join(base_dir, "tests", "test_smoke.py"), "w", encoding="utf-8") as f:
+            f.write("import unittest\n\nclass Smoke(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n")
+        return base_dir
+
+    def test_cli_help_and_invalid_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self.make_ci_env(td)
+            r_help = subprocess.run(["bash", self.CI_SCRIPT, "--help"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_help.returncode, 0, r_help.stderr)
+            self.assertIn("Usage: ./scripts/ci-local.sh", r_help.stdout)
+
+            for bad_args in (["--bogus"], ["--check-tag"], ["--check-tag="], ["--check-tag", "-bad"]):
+                r = subprocess.run(["bash", self.CI_SCRIPT, *bad_args], env=env, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2, f"expected exit 2 for {bad_args}, got {r.returncode}: {r.stderr}")
+
+            r_env_bad = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=self.make_ci_env(td, {"SLOPOPS_CI_CHECK_TAG": "-bad"}),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_env_bad.returncode, 2, r_env_bad.stderr)
+
+    def test_fixture_happy_path_spaces_and_tag_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            fixture = self.make_fixture_repo(os.path.join(td, "my slopops fixture"), version="0.1.0")
+            env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture})
+            r_ok = subprocess.run(
+                ["bash", self.CI_SCRIPT, "--check-tag", "v0.1.0"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("Verified tag v0.1.0 matches manifest.json version 0.1.0", r_ok.stdout)
+            self.assertIn("ALL STAGES PASSED", r_ok.stdout)
+            self.assertFalse(os.path.exists(os.path.join(fixture, "tests", "__pycache__")))
+
+            # Tag mismatch fails fast BEFORE unittest runs.
+            r_bad_tag = subprocess.run(
+                ["bash", self.CI_SCRIPT, "--check-tag", "v9.9.9"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_bad_tag.returncode, 1)
+            self.assertIn("does not match manifest.json version", r_bad_tag.stderr)
+            self.assertNotIn("unittest suite", r_bad_tag.stdout)
+
+    def test_negative_symlinks_syntax_gitleaks_override_and_recursion_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            fixture = self.make_fixture_repo(os.path.join(td, "fixture"))
+            base_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture})
+
+            # 1. Recursion guard refuses nested invocation against same canonical repo.
+            r_rec = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=dict(base_env, _SLOPOPS_CI_ACTIVE_REPO=os.path.realpath(fixture)),
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_rec.returncode, 1)
+            self.assertIn("recursive", r_rec.stderr)
+
+            # 2. Bad Bash syntax fails bash -n stage.
+            bad_sh = os.path.join(fixture, "scripts", "broken.sh")
+            with open(bad_sh, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env bash\nif then fi\n")
+            r_sh = subprocess.run(["bash", self.CI_SCRIPT, "--skip-gitleaks"], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(r_sh.returncode, 0)
+            os.unlink(bad_sh)
+
+            # 3. Bad Python syntax fails py_compile stage.
+            bad_py = os.path.join(fixture, "scripts", "broken.py")
+            with open(bad_py, "w", encoding="utf-8") as f:
+                f.write("def broken(:\n    pass\n")
+            r_py = subprocess.run(["bash", self.CI_SCRIPT, "--skip-gitleaks"], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(r_py.returncode, 0)
+            os.unlink(bad_py)
+
+            # 4. Symlink anywhere inside fixture fails zero-symlinks stage.
+            bad_link = os.path.join(fixture, "evil-link")
+            os.symlink("Ops.qml", bad_link)
+            r_link = subprocess.run(["bash", self.CI_SCRIPT, "--skip-gitleaks"], env=base_env, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(r_link.returncode, 0)
+            self.assertIn("Symlinks are forbidden", r_link.stderr)
+            os.unlink(bad_link)
+
+            # 5. .gitleaks.toml override fails even when gitleaks binary is absent from PATH.
+            no_gl_bin = os.path.join(td, "no-gitleaks-bin")
+            os.makedirs(no_gl_bin)
+            for tool in ("bash", "python3", "find", "mktemp", "mkdir", "rm", "grep", "dirname", "pwd", "env"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, os.path.join(no_gl_bin, tool))
+            gl_override = os.path.join(fixture, ".gitleaks.toml")
+            with open(gl_override, "w", encoding="utf-8") as f:
+                f.write('title = "override"\n')
+            r_gl = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=dict(base_env, PATH=no_gl_bin),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(r_gl.returncode, 0)
+            self.assertIn("Unexpected gitleaks override file", r_gl.stderr)
+            os.unlink(gl_override)
 
 
 if __name__ == "__main__":

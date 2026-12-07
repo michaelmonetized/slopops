@@ -1,7 +1,5 @@
 # SlopOps
 
-[![GitHub Actions CI workflow status](https://github.com/michaelmonetized/slopops/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/michaelmonetized/slopops/actions/workflows/ci.yml)
-
 **SlopOps** (`slopops`) is an Omarchy (`omarchy-shell`) Quickshell status bar widget for Hyprland that puts your Tailscale fleet, Vercel deployments, Sentry errors (cloud or self-hosted), PostHog traffic (US, EU, or self-hosted), and GitHub issues/PRs into one tabbed popup. Every integration is optional and degrades gracefully — configure only the services you use.
 
 ![SlopOps popup showing the Fleet tab active alongside Deploys, Sentry, Traffic, and Issues tabs, with 5/6 synthetic Tailscale hosts online (devbox idle, build-01 and worker-02 running T3 threads, edge-eu without T3, db-staging needing a T3 credential, and nas-backup offline)](docs/preview.png)
@@ -14,7 +12,7 @@ omarchy plugin add https://github.com/michaelmonetized/slopops.git --enable
 
 Zero tokens required to start — see [Installation & Quickstart](#installation--quickstart) for optional API credentials and the local `./install.sh` workflow.
 
-[What It Shows](#what-it-shows) · [Installation & Quickstart](#installation--quickstart) · [Requirements](#requirements) · [Update and Uninstall](#update-and-uninstall) · [Configuration Reference](#configuration-reference) · [Credentials and Environment Variables](#credentials-and-environment-variables) · [Tailscale Fleet, SSH Quick Shell, and T3 Code](#tailscale-fleet-ssh-quick-shell-and-t3-code) · [Troubleshooting](#troubleshooting) · [Files](#files) · [License](#license)
+[What It Shows](#what-it-shows) · [Installation & Quickstart](#installation--quickstart) · [Requirements](#requirements) · [Update and Uninstall](#update-and-uninstall) · [Configuration Reference](#configuration-reference) · [Credentials and Environment Variables](#credentials-and-environment-variables) · [Tailscale Fleet, SSH Quick Shell, and T3 Code](#tailscale-fleet-ssh-quick-shell-and-t3-code) · [Troubleshooting](#troubleshooting) · [Local CI & Contributing](#local-ci--contributing) · [Files](#files) · [License](#license)
 
 ## What It Shows
 
@@ -87,9 +85,22 @@ cd slopops
 
 `./install.sh` validates the plugin, copies runtime files into `~/.config/omarchy/plugins/slopops`, creates `~/.config/slopops/secrets.env` (`chmod 600`) if none exists, and enables the widget on the bar. Re-running `./install.sh` updates files in place without overwriting your credentials. Run `./install.sh --help` for options (`--no-enable`, `--section <section>`, `--force`).
 
+**Option C -- Verified release archive:**
+
+Download the packaged plugin archive and `SHA256SUMS` from the [GitHub Releases](https://github.com/michaelmonetized/slopops/releases) page, verify the checksum, extract, and run the installer:
+
+```bash
+VERSION=v0.1.0
+gh release download "$VERSION" --repo michaelmonetized/slopops -p "slopops-${VERSION}.tar.gz" -p SHA256SUMS
+sha256sum -c --strict SHA256SUMS
+tar -xzf "slopops-${VERSION}.tar.gz"
+cd "slopops-${VERSION}"
+./install.sh
+```
+
 ### 2. Configure Optional Credentials
 
-If you installed with Option B (`./install.sh`), `~/.config/slopops/secrets.env` was already created for you -- edit it directly. If you installed with Option A (`omarchy plugin add`), copy the template into `~/.config/slopops/secrets.env` with owner-only permissions (the guard skips copying if the file already exists):
+If you installed with Option B or C (`./install.sh`), `~/.config/slopops/secrets.env` was already created for you -- edit it directly. If you installed with Option A (`omarchy plugin add`), copy the template into `~/.config/slopops/secrets.env` with owner-only permissions (the guard skips copying if the file already exists):
 
 ```bash
 install -d -m 700 ~/.config/slopops
@@ -254,6 +265,17 @@ scripts/t3envs open workstation         # same, in a new terminal window
 - **Sentry `+ issue` says `Set issueRepo first`**: Run `omarchy bar set slopops issueRepo owner/repo` and confirm `gh auth status` succeeds.
 - **Fleet shows `ssh unreachable` on machines without T3 Code**: Disable T3 probing with `omarchy bar set slopops t3Port 0 --json`.
 
+## Local CI & Contributing
+
+SlopOps runs all verification checks locally — no cloud CI runners required:
+
+```bash
+./scripts/ci-local.sh           # full local verification (auto-enforces installed tools)
+./scripts/ci-local.sh --strict  # fail if omarchy, Qt6 qmllint, node, quickshell, or gitleaks is missing
+```
+
+The script checks zero symlinks, Bash syntax (`bash -n` and optional `shellcheck`), Python syntax (`py_compile`), Omarchy manifest validation (`omarchy plugin validate`), Qt6 QML syntax (`qmllint`), the full `unittest` suite (including `lib.js` via Node and headless Quickshell runtime checks), and `gitleaks` secret scanning. See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete local CI guide, pre-commit hygiene checklist, and local release procedure.
+
 ## Files
 
 - `manifest.json` -- Omarchy plugin manifest and per-widget settings schema
@@ -265,10 +287,12 @@ scripts/t3envs open workstation         # same, in a new terminal window
 - `scripts/_http.py` -- shared stdlib HTTP client, redirect/origin guards, and per-UID cache helper
 - `scripts/*.sh` -- JSON data fetchers (`vercel.sh`, `sentry.sh`, `posthog.sh`, `issues.sh`, `status.sh`, `fleet.sh` back-compat shim) and Sentry-to-GitHub promoter (`promote.sh`)
 - `scripts/t3envs` -- Tailscale fleet inspector, live T3 Code MCP probe, and quick-shell launcher
+- `scripts/ci-local.sh` -- local CI runner (symlinks, Bash/Python syntax, `omarchy plugin validate`, Qt6 `qmllint`, `unittest`, and `gitleaks`)
 - `install.sh`, `uninstall.sh` -- idempotent local installer and uninstaller
 - `secrets.env.example` -- credential template (never commit real `secrets.env`)
 - `tests/test_slopops.py` -- stdlib unit, install/uninstall, config-parity, and QML regression tests
-- `.github/workflows/ci.yml`, `.github/dependabot.yml` -- GitHub Actions CI (`bash -n`, `py_compile`, `unittest`, `gitleaks`) and monthly Actions update checks
+- `CONTRIBUTING.md` -- local CI workflow, contributor hygiene, and maintainer release procedure
+- `.github/workflows/ci.yml`, `.github/dependabot.yml` -- disabled legacy GitHub Actions workflow (superseded by local CI via `scripts/ci-local.sh`) and Dependabot config
 - `docs/preview.png` -- synthetic-data headless popup preview image used in documentation
 - `drafts/` -- release notes and maintainer publish checklists
 

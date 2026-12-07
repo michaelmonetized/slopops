@@ -6,3 +6,7 @@ __pycache__/
 *.pyo
 .pytest_cache/
 .DS_Store
+dist/
+SHA256SUMS
+*.tar.gz
+*.tar.gz.sha256

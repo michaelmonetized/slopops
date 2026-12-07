@@ -197,7 +197,7 @@ else
   for f in "$REPO_DIR"/scripts/*; do
     base="$(basename "$f")"
     case "$base" in
-      __pycache__|*.pyc|*.pyo|*.env|t3-mcp-token) continue ;;
+      __pycache__|*.pyc|*.pyo|*.env|t3-mcp-token|ci-local.sh) continue ;;
     esac
     [[ -L "$f" ]] && fail "symlinks are not allowed in source repo: $f"
     [[ -f "$f" ]] || continue
