@@ -16,6 +16,12 @@ Require every optional local check (fails if `omarchy`, Qt6 `qmllint`, `node`, `
 ./scripts/ci-local.sh --strict
 ```
 
+Optionally, when invoked through a local `fleet-ci` runner, `run-ci.sh` auto-discovers `scripts/ci-local.sh` directly (no `--script` flag needed) and forwards `FLEET_CI_STRICT=1`:
+
+```bash
+FLEET_CI_STRICT=1 ~/Projects/fleet-ci/run-ci.sh --no-pull ~/Projects/slopops
+```
+
 ### What `scripts/ci-local.sh` checks
 
 1. **Release tag parity** *(optional, `--check-tag vX.Y.Z`)*: verifies the tag matches `v<manifest.json version>`.
@@ -165,6 +171,12 @@ HOME="$VERIFY/home" XDG_CONFIG_HOME="$VERIFY/xdg" SLOPOPS_PLUGIN_DIR="$VERIFY/pl
 ```
 
 ### 6. Publish and verify GitHub Release assets
+
+You can optionally run a local-only dry run first with `fleet-ci`'s `release-local.sh` (which verifies author/tagger identity, scans git history + archive contents via `gitleaks dir --max-archive-depth 2` while allowing clean `secrets.env.example` templates, and generates and validates a staged `SHA256SUMS` without tagging or calling GitHub):
+
+```bash
+~/Projects/fleet-ci/release-local.sh --dry-run --repo-dir . "$VERSION" "dist/slopops-${VERSION}.tar.gz"
+```
 
 Create a new release (or upload assets to an existing release with `gh release upload`):
 

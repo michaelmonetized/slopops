@@ -1126,6 +1126,116 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                     self.assertEqual(r_js_bad.returncode, 0, r_js_bad.stderr)
                     self.assertIn("non-loopback", json.loads(r_js_bad.stdout.strip().splitlines()[-1])["error"])
 
+                # Test PROBE and PROBE_JS server-runtime.json fallbacks (direct root + dev/),
+                # precedence, non-string fallthrough, multi-slash origin trimming, case-insensitive SSE Content-Type,
+                # null/string total coercion, and non-loopback rejection on fallback paths.
+                def compat_mcp_handler(req):
+                    if req["path"] != "/mcp":
+                        return 404, {}, {"error": f"unexpected path: {req['path']}"}
+                    body = json.loads(req["body"] or "{}")
+                    method = body.get("method")
+                    rid = body.get("id")
+                    if method == "initialize":
+                        return 200, {"mcp-session-id": "sess-compat", "content-type": "Text/Event-Stream; charset=utf-8"}, (
+                            f'data: {json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})}\n\n'
+                        )
+                    if method == "notifications/initialized":
+                        return 202, {}, b""
+                    name = (body.get("params") or {}).get("name")
+                    if name == "t3_environment_read":
+                        res = {"label": "devbox", "serverVersion": "0.1.17", "environmentId": "e1", "platform": "linux"}
+                    elif name == "t3_project_list":
+                        res = {
+                            "projects": [
+                                {"id": "p1", "title": "alpha", "workspaceRoot": "/tmp/alpha"},
+                                {"id": "p2", "title": "beta", "workspaceRoot": "/tmp/beta"},
+                            ],
+                            "nextCursor": None,
+                        }
+                    else:
+                        pid = ((body.get("params") or {}).get("arguments") or {}).get("projectId")
+                        res = {"total": None} if pid == "p1" else {"total": "2"}
+                    return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": res}}
+
+                with MockHttpServer(compat_mcp_handler) as compat_srv:
+                    for rel_sub in ("", "dev"):
+                        rt_home = os.path.join(td, f"t3home-compat-{rel_sub or 'root'}")
+                        rt_dir = os.path.join(rt_home, rel_sub) if rel_sub else rt_home
+                        os.makedirs(rt_dir, exist_ok=True)
+                        with open(os.path.join(rt_dir, "server-runtime.json"), "w", encoding="utf-8") as f:
+                            json.dump({"origin": compat_srv.url + "///"}, f)
+                        env_compat = dict(env, T3CODE_HOME=rt_home)
+                        r_py_c = subprocess.run(
+                            [sys.executable, "-B", "-", "0"],
+                            input=t3m.PROBE,
+                            env=env_compat,
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertEqual(r_py_c.returncode, 0, r_py_c.stderr)
+                        py_c = json.loads(r_py_c.stdout.strip().splitlines()[-1])
+                        self.assertEqual(py_c["t3"], "ok", py_c)
+                        self.assertEqual(py_c["origin"], compat_srv.url)
+                        self.assertEqual(py_c["active"], 2)
+                        self.assertEqual(py_c["projectCount"], 2)
+                        if node_bin:
+                            r_js_c = subprocess.run(
+                                [node_bin, "-", "0"],
+                                input=t3m.PROBE_JS,
+                                env=env_compat,
+                                capture_output=True,
+                                text=True,
+                                timeout=15,
+                            )
+                            self.assertEqual(r_js_c.returncode, 0, r_js_c.stderr)
+                            js_c = json.loads(r_js_c.stdout.strip().splitlines()[-1])
+                            self.assertEqual(js_c["t3"], "ok", js_c)
+                            self.assertEqual(js_c["origin"], compat_srv.url)
+                            self.assertEqual(js_c["active"], 2)
+                            self.assertEqual(js_c["projectCount"], 2)
+
+                    # Precedence: userdata/server-runtime.json beats root server-runtime.json.
+                    rt_prec = os.path.join(td, "t3home-prec")
+                    os.makedirs(os.path.join(rt_prec, "userdata"), exist_ok=True)
+                    with open(os.path.join(rt_prec, "userdata", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": compat_srv.url}, f)
+                    with open(os.path.join(rt_prec, "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": "https://evil.example:3773"}, f)
+                    for runner_cmd, probe_src in (([sys.executable, "-B", "-", "0"], t3m.PROBE), *(([node_bin, "-", "0"], t3m.PROBE_JS) for _ in ([1] if node_bin else []))):
+                        rp = subprocess.run(runner_cmd, input=probe_src, env=dict(env, T3CODE_HOME=rt_prec), capture_output=True, text=True, timeout=15)
+                        self.assertEqual(rp.returncode, 0, rp.stderr)
+                        dp = json.loads(rp.stdout.strip().splitlines()[-1])
+                        self.assertEqual(dp["t3"], "ok", dp)
+                        self.assertEqual(dp["origin"], compat_srv.url)
+
+                    # Non-string origin in userdata/server-runtime.json falls through to valid dev/server-runtime.json.
+                    rt_fall = os.path.join(td, "t3home-fallthrough")
+                    os.makedirs(os.path.join(rt_fall, "userdata"), exist_ok=True)
+                    os.makedirs(os.path.join(rt_fall, "dev"), exist_ok=True)
+                    with open(os.path.join(rt_fall, "userdata", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": 12345}, f)
+                    with open(os.path.join(rt_fall, "dev", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": compat_srv.url + "//"}, f)
+                    for runner_cmd, probe_src in (([sys.executable, "-B", "-", "0"], t3m.PROBE), *(([node_bin, "-", "0"], t3m.PROBE_JS) for _ in ([1] if node_bin else []))):
+                        rf = subprocess.run(runner_cmd, input=probe_src, env=dict(env, T3CODE_HOME=rt_fall), capture_output=True, text=True, timeout=15)
+                        self.assertEqual(rf.returncode, 0, rf.stderr)
+                        df = json.loads(rf.stdout.strip().splitlines()[-1])
+                        self.assertEqual(df["t3"], "ok", df)
+                        self.assertEqual(df["origin"], compat_srv.url)
+
+                    # Non-loopback origin on fallback dev/server-runtime.json is still refused in both probes.
+                    rt_bad_dev = os.path.join(td, "t3home-baddev")
+                    os.makedirs(os.path.join(rt_bad_dev, "dev"), exist_ok=True)
+                    with open(os.path.join(rt_bad_dev, "dev", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": "https://evil.example:3773"}, f)
+                    for runner_cmd, probe_src in (([sys.executable, "-B", "-", "0"], t3m.PROBE), *(([node_bin, "-", "0"], t3m.PROBE_JS) for _ in ([1] if node_bin else []))):
+                        rb = subprocess.run(runner_cmd, input=probe_src, env=dict(env, T3CODE_HOME=rt_bad_dev), capture_output=True, text=True, timeout=15)
+                        self.assertEqual(rb.returncode, 0, rb.stderr)
+                        db = json.loads(rb.stdout.strip().splitlines()[-1])
+                        self.assertEqual(db["t3"], "down", db)
+                        self.assertIn("non-loopback", db["error"])
+
                 # fleet.sh --t3-port 0 skips T3 probe (`t3 == "na"`).
                 d_not3 = json.loads(subprocess.run(["bash", f"{SCRIPTS_DIR}/fleet.sh", "--t3-port", "0"], env=env, capture_output=True, text=True).stdout)
                 self.assertTrue(all(e["t3"] == "na" for e in d_not3["envs"]))
@@ -1591,8 +1701,11 @@ class TestParityAndQmlSafety(unittest.TestCase):
         self.assertIn(f"/v{version}/docs/preview.png", rel_notes)
         with open(checklist_path, "r", encoding="utf-8") as f:
             checklist = f.read()
-        self.assertIn(f"git tag -a v{version}", checklist)
-        self.assertIn(f"gh release create v{version}", checklist)
+        self.assertIn(f"releases/tag/v{version}", checklist)
+        self.assertIn(f"slopops-v{version}.tar.gz", checklist)
+        self.assertIn("docs/social-preview.png", checklist)
+        self.assertNotIn("gh run list", checklist)
+        self.assertNotIn("gh run watch", checklist)
 
         defaults = manifest["barWidget"]["defaults"]
         schema = manifest["barWidget"]["schema"]
@@ -1856,52 +1969,58 @@ console.log("LIB_JS_PASS");
             self.assertEqual(os.path.commonpath([real_root, os.path.realpath(full)]), real_root)
         self.assertGreaterEqual(anchor_checked, 10)
 
-        # Validate docs/preview.png binary integrity, dimensions, zlib stream, & zero ancillary metadata chunks.
-        png_path = os.path.join(REPO_ROOT, "docs", "preview.png")
-        self.assertTrue(os.path.isfile(png_path) and not os.path.islink(png_path))
-        size = os.path.getsize(png_path)
-        self.assertGreater(size, 1024)
-        self.assertLessEqual(size, 80 * 1024, f"docs/preview.png too large for plugin clones: {size} bytes")
+        # Validate docs/preview.png and docs/social-preview.png binary integrity, dimensions, zlib stream, & zero ancillary metadata chunks.
+        def assert_clean_png(rel_path, min_bytes, max_bytes, exact_dims=None):
+            png_path = os.path.join(REPO_ROOT, rel_path)
+            self.assertTrue(os.path.isfile(png_path) and not os.path.islink(png_path), f"missing regular PNG: {rel_path}")
+            size = os.path.getsize(png_path)
+            self.assertGreater(size, min_bytes, f"{rel_path} unexpectedly tiny: {size} bytes")
+            self.assertLessEqual(size, max_bytes, f"{rel_path} too large: {size} bytes")
 
-        with open(png_path, "rb") as f:
-            raw = f.read()
-        self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n", "invalid PNG magic bytes")
-        allowed_chunks = {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"cHRM"}
-        pos = 8
-        chunk_idx = 0
-        idat_parts = []
-        saw_ihdr = False
-        saw_iend = False
-        while pos < len(raw):
-            self.assertLessEqual(pos + 12, len(raw), "truncated PNG chunk")
-            length = struct.unpack(">I", raw[pos:pos + 4])[0]
-            ctype = raw[pos + 4:pos + 8]
-            cdata_end = pos + 8 + length
-            self.assertLessEqual(cdata_end + 4, len(raw), f"truncated PNG chunk data for {ctype!r}")
-            cdata = raw[pos + 8:cdata_end]
-            crc = struct.unpack(">I", raw[cdata_end:cdata_end + 4])[0]
-            self.assertEqual(zlib.crc32(ctype + cdata) & 0xFFFFFFFF, crc, f"PNG CRC mismatch in {ctype!r}")
-            self.assertIn(ctype, allowed_chunks, f"disallowed PNG metadata/ancillary chunk {ctype!r} in docs/preview.png")
-            if chunk_idx == 0:
-                self.assertEqual(ctype, b"IHDR", "first PNG chunk must be IHDR")
-                self.assertEqual(length, 13, "IHDR length must be 13")
-                w, h = struct.unpack(">II", cdata[:8])
-                self.assertGreater(w, 0)
-                self.assertGreater(h, 0)
-                saw_ihdr = True
-            elif ctype == b"IDAT":
-                idat_parts.append(cdata)
-            pos = cdata_end + 4
-            chunk_idx += 1
-            if ctype == b"IEND":
-                self.assertEqual(length, 0, "IEND chunk must have length 0")
-                saw_iend = True
-                self.assertEqual(pos, len(raw), "trailing bytes after PNG IEND")
-                break
-        self.assertTrue(saw_ihdr and idat_parts and saw_iend, "incomplete PNG structure")
-        self.assertGreater(len(zlib.decompress(b"".join(idat_parts))), 0)
+            with open(png_path, "rb") as f:
+                raw = f.read()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n", f"invalid PNG magic bytes in {rel_path}")
+            allowed_chunks = {b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"sRGB", b"gAMA", b"cHRM"}
+            pos = 8
+            chunk_idx = 0
+            idat_parts = []
+            saw_ihdr = False
+            saw_iend = False
+            while pos < len(raw):
+                self.assertLessEqual(pos + 12, len(raw), f"truncated PNG chunk in {rel_path}")
+                length = struct.unpack(">I", raw[pos:pos + 4])[0]
+                ctype = raw[pos + 4:pos + 8]
+                cdata_end = pos + 8 + length
+                self.assertLessEqual(cdata_end + 4, len(raw), f"truncated PNG chunk data for {ctype!r} in {rel_path}")
+                cdata = raw[pos + 8:cdata_end]
+                crc = struct.unpack(">I", raw[cdata_end:cdata_end + 4])[0]
+                self.assertEqual(zlib.crc32(ctype + cdata) & 0xFFFFFFFF, crc, f"PNG CRC mismatch in {ctype!r} ({rel_path})")
+                self.assertIn(ctype, allowed_chunks, f"disallowed PNG metadata/ancillary chunk {ctype!r} in {rel_path}")
+                if chunk_idx == 0:
+                    self.assertEqual(ctype, b"IHDR", f"first PNG chunk must be IHDR in {rel_path}")
+                    self.assertEqual(length, 13, f"IHDR length must be 13 in {rel_path}")
+                    w, h = struct.unpack(">II", cdata[:8])
+                    self.assertGreater(w, 0)
+                    self.assertGreater(h, 0)
+                    if exact_dims is not None:
+                        self.assertEqual((w, h), exact_dims, f"{rel_path} dimensions must be {exact_dims[0]}x{exact_dims[1]}, got {w}x{h}")
+                    saw_ihdr = True
+                elif ctype == b"IDAT":
+                    idat_parts.append(cdata)
+                pos = cdata_end + 4
+                chunk_idx += 1
+                if ctype == b"IEND":
+                    self.assertEqual(length, 0, f"IEND chunk must have length 0 in {rel_path}")
+                    saw_iend = True
+                    self.assertEqual(pos, len(raw), f"trailing bytes after PNG IEND in {rel_path}")
+                    break
+            self.assertTrue(saw_ihdr and idat_parts and saw_iend, f"incomplete PNG structure in {rel_path}")
+            self.assertGreater(len(zlib.decompress(b"".join(idat_parts))), 0)
 
-        # README ## Files documents key repo files, workflows, preview, QML tabs/bits, and scripts.
+        assert_clean_png("docs/preview.png", min_bytes=1024, max_bytes=80 * 1024)
+        assert_clean_png("docs/social-preview.png", min_bytes=4096, max_bytes=250 * 1024, exact_dims=(1280, 640))
+
+        # README ## Files documents key repo files, workflows, preview, social preview, QML tabs/bits, and scripts.
         files_sec = readme.split("## Files", 1)[1]
         for expected in (
             ".github/workflows/ci.yml",
@@ -1909,6 +2028,7 @@ console.log("LIB_JS_PASS");
             "CONTRIBUTING.md",
             "scripts/ci-local.sh",
             "docs/preview.png",
+            "docs/social-preview.png",
             "manifest.json",
             "Ops.qml",
             "lib.js",
@@ -1977,6 +2097,13 @@ console.log("LIB_JS_PASS");
         with open(os.path.join(REPO_ROOT, "tabs", "SentryTab.qml"), "r", encoding="utf-8") as f:
             st = f.read()
         self.assertIn("id: promoteProc", st)
+
+        # TrafficTab 30-day bars must scale against barRow.height (never overflow chart.height).
+        with open(os.path.join(REPO_ROOT, "tabs", "TrafficTab.qml"), "r", encoding="utf-8") as f:
+            tt = f.read()
+        self.assertIn("id: barRow", tt)
+        self.assertIn("* barRow.height", tt)
+        self.assertNotIn("* chart.height", tt)
 
     def test_headless_quickshell_runtime(self):
         qs_bin = shutil.which("quickshell")

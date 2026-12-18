@@ -89,13 +89,22 @@ for c in (shutil.which("t3"), os.path.expanduser("~/.local/bin/t3"), os.path.joi
           "/opt/homebrew/bin/t3", "/usr/local/bin/t3"):
     if c and os.access(c, os.X_OK):
         t3 = c; break
-try:
-    with open(os.path.join(home, "userdata", "server-runtime.json")) as f:
-        rt_data = json.load(f)
-        raw_origin = rt_data.get("origin") if isinstance(rt_data, dict) else ""
-        origin = raw_origin.rstrip("/") if isinstance(raw_origin, str) else ""
-except (OSError, ValueError):
-    origin = ""
+origin = ""
+for rt_path in (
+    os.path.join(home, "userdata", "server-runtime.json"),
+    os.path.join(home, "server-runtime.json"),
+    os.path.join(home, "dev", "server-runtime.json"),
+):
+    try:
+        with open(rt_path) as f:
+            rt_data = json.load(f)
+            raw_origin = rt_data.get("origin") if isinstance(rt_data, dict) else ""
+            cand_origin = raw_origin.rstrip("/") if isinstance(raw_origin, str) else ""
+            if cand_origin:
+                origin = cand_origin
+                break
+    except (OSError, ValueError):
+        continue
 if not origin:
     out["t3"] = "down" if t3 else "absent"
     out["error"] = "no running T3 server" if t3 else "T3 Code not installed"
@@ -202,7 +211,7 @@ class Mcp:
             raw = raw_bytes.decode("utf-8", "replace")
             if not raw.strip():
                 return None
-            if r.headers.get("content-type", "").startswith("text/event-stream"):
+            if r.headers.get("content-type", "").lower().startswith("text/event-stream"):
                 for line in raw.splitlines():
                     if line.startswith("data:"):
                         m = json.loads(line[5:])
@@ -247,7 +256,7 @@ def probe(token):
         if remaining(1.0) <= 0:
             break
         try:
-            n = mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1}).get("total", 0)
+            n = int(mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1}).get("total") or 0)
         except (TimeoutError, socket.timeout):
             break
         except urllib.error.URLError as ue:
@@ -311,7 +320,14 @@ const exe = (p) => { try { fs.accessSync(p, fs.constants.X_OK); return true; } c
 const t3 = [...(process.env.PATH || "").split(":").map((d) => path.join(d, "t3")),
   path.join(os.homedir(), ".local/bin/t3"), path.join(home, "bin/t3"), "/opt/homebrew/bin/t3", "/usr/local/bin/t3"].find(exe);
 let origin = "";
-try { origin = (JSON.parse(fs.readFileSync(path.join(home, "userdata/server-runtime.json"), "utf8")).origin || "").replace(/\/$/, ""); } catch {}
+for (const rtPath of [path.join(home, "userdata/server-runtime.json"), path.join(home, "server-runtime.json"), path.join(home, "dev/server-runtime.json")]) {
+  try {
+    const rtData = JSON.parse(fs.readFileSync(rtPath, "utf8"));
+    const rawOrigin = rtData && typeof rtData === "object" ? rtData.origin : "";
+    const candOrigin = typeof rawOrigin === "string" ? rawOrigin.replace(/\/+$/, "") : "";
+    if (candOrigin) { origin = candOrigin; break; }
+  } catch {}
+}
 const tokdir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "slopops");
 const tokfile = path.join(tokdir, "t3-mcp-token");
 const readToken = () => {
@@ -368,7 +384,7 @@ async function probe(token) {
     const raw = await r.text();
     if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw new Error("MCP response too large");
     if (!raw.trim()) return null;
-    if ((r.headers.get("content-type") || "").startsWith("text/event-stream")) {
+    if ((r.headers.get("content-type") || "").toLowerCase().startsWith("text/event-stream")) {
       for (const line of raw.split("\n")) if (line.startsWith("data:")) { const m = JSON.parse(line.slice(5)); if ("id" in m) return m; }
       return null;
     }
@@ -409,7 +425,7 @@ async function probe(token) {
       if (e && (e.name === "TimeoutError" || e.name === "AbortError" || String(e.message || "").includes("deadline"))) break;
       throw e;
     }
-    const k = t.total || 0; active += k;
+    const k = Math.trunc(Number(t.total)) || 0; active += k;
     rows.push({ id: p.id, title: p.title || "", root: p.workspaceRoot || "", active: k });
   }
   rows.sort((a, b) => b.active - a.active || a.title.toLowerCase().localeCompare(b.title.toLowerCase()));

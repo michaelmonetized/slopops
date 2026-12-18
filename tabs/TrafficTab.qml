@@ -142,11 +142,12 @@ Item {
           Layout.fillHeight: true
 
           Row {
+            id: barRow
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: 14
-            height: parent.height - 18
+            anchors.bottomMargin: 16
+            height: Math.max(2, parent.height - 20)
             spacing: 2
 
             Repeater {
@@ -158,7 +159,7 @@ Item {
                 required property int index
 
                 width: Math.max(1, (chart.width - Math.max(0, t.window30.length - 1) * 2) / Math.max(1, t.window30.length))
-                height: Math.max(2, ((Number(dayBar.modelData.count) || 0) / t.maxCount) * chart.height)
+                height: Math.max(2, ((Number(dayBar.modelData.count) || 0) / t.maxCount) * barRow.height)
                 anchors.bottom: parent.bottom
                 radius: 1.5
                 color: (barMouse.containsMouse || t.selectedDay === dayBar.index) ? "#b4befe" : "#89b4fa"

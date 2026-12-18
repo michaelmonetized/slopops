@@ -267,11 +267,17 @@ scripts/t3envs open workstation         # same, in a new terminal window
 
 ## Local CI & Contributing
 
-SlopOps runs all verification checks locally — no cloud CI runners required:
+SlopOps runs all verification checks locally — no GitHub Actions or cloud CI runners required:
 
 ```bash
 ./scripts/ci-local.sh           # full local verification (auto-enforces installed tools)
 ./scripts/ci-local.sh --strict  # fail if omarchy, Qt6 qmllint, node, quickshell, or gitleaks is missing
+```
+
+If you optionally run local builds through a local `fleet-ci` runner, `run-ci.sh` auto-discovers `scripts/ci-local.sh` directly with no `--script` override needed:
+
+```bash
+FLEET_CI_STRICT=1 ~/Projects/fleet-ci/run-ci.sh --no-pull ~/Projects/slopops
 ```
 
 The script checks zero symlinks, Bash syntax (`bash -n` and optional `shellcheck`), Python syntax (`py_compile`), Omarchy manifest validation (`omarchy plugin validate`), Qt6 QML syntax (`qmllint`), the full `unittest` suite (including `lib.js` via Node and headless Quickshell runtime checks), and `gitleaks` secret scanning. See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete local CI guide, pre-commit hygiene checklist, and local release procedure.
@@ -294,6 +300,7 @@ The script checks zero symlinks, Bash syntax (`bash -n` and optional `shellcheck
 - `CONTRIBUTING.md` -- local CI workflow, contributor hygiene, and maintainer release procedure
 - `.github/workflows/ci.yml`, `.github/dependabot.yml` -- disabled legacy GitHub Actions workflow (superseded by local CI via `scripts/ci-local.sh`) and Dependabot config
 - `docs/preview.png` -- synthetic-data headless popup preview image used in documentation
+- `docs/social-preview.png` -- deterministic `1280x640` synthetic GitHub Social Preview banner
 - `drafts/` -- release notes and maintainer publish checklists
 
 ## License
