@@ -10,7 +10,7 @@ Run the full verification suite from the repository root:
 ./scripts/ci-local.sh
 ```
 
-Require every optional local check (fails if `omarchy`, Qt6 `qmllint`, `node`, `quickshell` + Omarchy `shell/`, or `gitleaks` is absent):
+Require every optional local check (fails if `omarchy`, Qt6 `qmllint`, `node`, or `quickshell` + Omarchy `shell/` is absent; `gitleaks` already fails closed by default, and `--strict` also forbids `--skip-gitleaks`):
 
 ```bash
 ./scripts/ci-local.sh --strict
@@ -31,7 +31,7 @@ FLEET_CI_STRICT=1 ~/Projects/fleet-ci/run-ci.sh --no-pull ~/Projects/slopops
 5. **Omarchy plugin validation**: runs `omarchy plugin validate` when `omarchy` is installed.
 6. **Qt6 QML syntax lint**: locates Qt6 `qmllint` (`qmllint-qt6`, `qmllint6`, `/usr/lib/qt6/bin/qmllint`, `/usr/lib64/qt6/bin/qmllint`, or `qmllint` >= 6.x; ignores Qt5 `qmllint 1.0`) and checks all `.qml` files for syntax errors.
 7. **Unit & runtime test suite**: runs `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v`. Automatically sets `SLOPOPS_REQUIRE_NODE=1` when `node` is installed and `SLOPOPS_REQUIRE_QUICKSHELL=1` when both `quickshell` and an Omarchy `shell/` directory are present.
-8. **Secret scanning**: rejects `.gitleaks.toml` / `.gitleaksignore` overrides anywhere in the repository, then runs hardened `gitleaks git` and `gitleaks dir` with `--redact --ignore-gitleaks-allow` and an empty ignore file (`GITLEAKS_CONFIG` / `GITLEAKS_CONFIG_TOML` unset).
+8. **Secret scanning (fail-closed by default)**: rejects `.gitleaks.toml` / `.gitleaksignore` overrides anywhere in the repository, fails closed if `gitleaks` is absent (unless `--skip-gitleaks` / `SLOPOPS_CI_SKIP_GITLEAKS=1` is passed outside `--strict` mode), and runs hardened `gitleaks git` (HEAD history + staged changes) plus symlink-safe `copy_for_scan` staged `gitleaks dir --max-archive-depth 2` with `--redact --ignore-gitleaks-allow` and an empty ignore file (`GITLEAKS_CONFIG` / `GITLEAKS_CONFIG_TOML` unset).
 
 Run `./scripts/ci-local.sh --help` for all CLI flags and environment overrides.
 

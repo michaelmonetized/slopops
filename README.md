@@ -270,8 +270,8 @@ scripts/t3envs open workstation         # same, in a new terminal window
 SlopOps runs all verification checks locally — no GitHub Actions or cloud CI runners required:
 
 ```bash
-./scripts/ci-local.sh           # full local verification (auto-enforces installed tools)
-./scripts/ci-local.sh --strict  # fail if omarchy, Qt6 qmllint, node, quickshell, or gitleaks is missing
+./scripts/ci-local.sh           # full local verification (fail-closed gitleaks + installed tools)
+./scripts/ci-local.sh --strict  # also require omarchy, Qt6 qmllint, node, quickshell, and forbid --skip-gitleaks
 ```
 
 If you optionally run local builds through a local `fleet-ci` runner, `run-ci.sh` auto-discovers `scripts/ci-local.sh` directly with no `--script` override needed:

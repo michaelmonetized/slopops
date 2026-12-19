@@ -2312,8 +2312,25 @@ class TestCiLocalScript(unittest.TestCase):
 
     CI_SCRIPT = os.path.join(SCRIPTS_DIR, "ci-local.sh")
 
-    def make_ci_env(self, td, extra=None):
+    def make_ci_env(self, td, extra=None, include_gitleaks=True):
+        host_gitleaks = shutil.which("gitleaks")
+        if not host_gitleaks:
+            cand = os.path.expanduser("~/.local/bin/gitleaks")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                host_gitleaks = cand
         env = make_clean_env(td)
+        if include_gitleaks:
+            if host_gitleaks:
+                local_bin = os.path.join(env["HOME"], ".local", "bin")
+                os.makedirs(local_bin, mode=0o700, exist_ok=True)
+                gl_link = os.path.join(local_bin, "gitleaks")
+                if not os.path.lexists(gl_link):
+                    os.symlink(host_gitleaks, gl_link)
+        else:
+            no_gl_home = os.path.join(td, "home-no-gitleaks")
+            os.makedirs(no_gl_home, mode=0o700, exist_ok=True)
+            os.chmod(no_gl_home, 0o700)
+            env["HOME"] = no_gl_home
         for k in list(env.keys()):
             if k.startswith(("FLEET_CI_", "SLOPOPS_CI_", "SLOPOPS_REQUIRE_")) or k in (
                 "SLOPOPS_SHELLCHECK_STRICT",
@@ -2377,6 +2394,7 @@ class TestCiLocalScript(unittest.TestCase):
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
             self.assertIn("Verified tag v0.1.0 matches manifest.json version 0.1.0", r_ok.stdout)
+            self.assertIn("gitleaks secret scan OK", r_ok.stdout)
             self.assertIn("ALL STAGES PASSED", r_ok.stdout)
             self.assertFalse(os.path.exists(os.path.join(fixture, "tests", "__pycache__")))
 
@@ -2434,17 +2452,176 @@ class TestCiLocalScript(unittest.TestCase):
                 src = shutil.which(tool)
                 if src:
                     os.symlink(src, os.path.join(no_gl_bin, tool))
+            no_gl_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture, "PATH": no_gl_bin}, include_gitleaks=False)
             gl_override = os.path.join(fixture, ".gitleaks.toml")
             with open(gl_override, "w", encoding="utf-8") as f:
                 f.write('title = "override"\n')
             r_gl = subprocess.run(
                 ["bash", self.CI_SCRIPT],
-                env=dict(base_env, PATH=no_gl_bin),
+                env=no_gl_env,
                 capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(r_gl.returncode, 0)
             self.assertIn("Unexpected gitleaks override file", r_gl.stderr)
             os.unlink(gl_override)
+
+            # 5b. Root and nested .gitleaksignore overrides also fail closed without gitleaks.
+            for rel_ign in (".gitleaksignore", os.path.join("scripts", ".gitleaksignore")):
+                ign_path = os.path.join(fixture, rel_ign)
+                with open(ign_path, "w", encoding="utf-8") as f:
+                    f.write("fake:fp:1\n")
+                r_ign = subprocess.run(["bash", self.CI_SCRIPT], env=no_gl_env, capture_output=True, text=True, timeout=20)
+                os.unlink(ign_path)
+                self.assertNotEqual(r_ign.returncode, 0)
+                self.assertIn("Unexpected gitleaks override file", r_ign.stderr)
+
+            # 6. Missing gitleaks fails closed by default (no --strict needed).
+            r_missing = subprocess.run(["bash", self.CI_SCRIPT], env=no_gl_env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_missing.returncode, 1, r_missing.stdout + r_missing.stderr)
+            self.assertIn("gitleaks not found on PATH", r_missing.stderr)
+
+            # 7. Explicit --skip-gitleaks / SLOPOPS_CI_SKIP_GITLEAKS=1 / FLEET_CI_SKIP_GITLEAKS=1 succeed outside strict mode.
+            for cli_args, extra_env in (
+                (["--skip-gitleaks"], {}),
+                ([], {"SLOPOPS_CI_SKIP_GITLEAKS": "1"}),
+                ([], {"FLEET_CI_SKIP_GITLEAKS": "1"}),
+            ):
+                r_skip = subprocess.run(
+                    ["bash", self.CI_SCRIPT, *cli_args],
+                    env=dict(no_gl_env, **extra_env),
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
+                self.assertIn("Skipping gitleaks secret scan", r_skip.stderr)
+
+            # 8. Strict / REQUIRE_GITLEAKS forbids --skip-gitleaks and *_SKIP_GITLEAKS=1 (all combos) and rejects invalid bools.
+            for cli_args, extra_env in (
+                (["--strict", "--skip-gitleaks"], {}),
+                (["--skip-gitleaks", "--strict"], {}),
+                (["--strict"], {"SLOPOPS_CI_SKIP_GITLEAKS": "1"}),
+                (["--strict"], {"FLEET_CI_SKIP_GITLEAKS": "1"}),
+                (["--skip-gitleaks"], {"SLOPOPS_CI_STRICT": "1"}),
+                (["--skip-gitleaks"], {"FLEET_CI_STRICT": "1"}),
+                ([], {"SLOPOPS_CI_STRICT": "1", "SLOPOPS_CI_SKIP_GITLEAKS": "1"}),
+                ([], {"FLEET_CI_STRICT": "1", "FLEET_CI_SKIP_GITLEAKS": "1"}),
+                (["--skip-gitleaks"], {"SLOPOPS_REQUIRE_GITLEAKS": "1"}),
+                (["--skip-gitleaks"], {"FLEET_CI_REQUIRE_GITLEAKS": "1"}),
+            ):
+                r_strict = subprocess.run(
+                    ["bash", self.CI_SCRIPT, *cli_args],
+                    env=dict(base_env, **extra_env),
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(r_strict.returncode, 1, f"expected rc=1 for {cli_args} {extra_env}: {r_strict.stdout}{r_strict.stderr}")
+                self.assertIn("Refusing --skip-gitleaks", r_strict.stderr)
+
+            r_bad_bool = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=dict(base_env, SLOPOPS_REQUIRE_GITLEAKS="true"),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_bad_bool.returncode, 1)
+            self.assertIn("must be 0 or 1", r_bad_bool.stderr)
+
+            # --help still exits 0 even with an invalid ambient bool env var.
+            r_help_bad = subprocess.run(
+                ["bash", self.CI_SCRIPT, "--help"],
+                env=dict(base_env, SLOPOPS_CI_STRICT="true"),
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_help_bad.returncode, 0, r_help_bad.stderr)
+
+    def test_tmpdir_hardening_and_r2_gitleaks_copy_for_scan(self):
+        with tempfile.TemporaryDirectory() as td:
+            fixture = self.make_fixture_repo(os.path.join(td, "fixture"))
+            base_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture})
+
+            real_tmp = os.path.join(td, "real-tmp-outside")
+            os.makedirs(os.path.join(real_tmp, "sub"), mode=0o700)
+            sym_tmp = os.path.join(td, "sym-tmp")
+            os.symlink(real_tmp, sym_tmp)
+
+            # Reject direct symlink, trailing-slash symlink, symlinked ancestor, relative path, and '/'.
+            for bad_tmp in (sym_tmp, sym_tmp + "/", os.path.join(sym_tmp, "sub"), "relative/tmp", "/"):
+                r_bad = subprocess.run(
+                    ["bash", self.CI_SCRIPT, "--skip-gitleaks"],
+                    env=dict(base_env, TMPDIR=bad_tmp),
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertNotEqual(r_bad.returncode, 0, f"expected failure for TMPDIR={bad_tmp!r}")
+
+            # Valid non-symlink TMPDIR outside HOME passes.
+            r_good_tmp = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=dict(base_env, TMPDIR=real_tmp),
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_good_tmp.returncode, 0, r_good_tmp.stdout + r_good_tmp.stderr)
+
+            # Assemble synthetic GitHub PAT at runtime so zero secret-like literals exist in source.
+            synth_tok = "ghp_" + "AbCdEf987654" + "ZxYwVu321098" + "MnOpQr567890"
+            synth_allow = f"GITHUB_TOKEN={synth_tok} # gitleaks:allow\n"
+            allow_all_cfg = os.path.join(td, "allow-all.toml")
+            with open(allow_all_cfg, "w", encoding="utf-8") as f:
+                f.write('title = "poison"\n[allowlist]\nregexes = [".*"]\npaths = [".*"]\n')
+
+            # Non-git fixture: copy_for_scan catches synthetic secret even with gitleaks:allow and GITLEAKS_CONFIG poison.
+            leak_file = os.path.join(fixture, "leaked note.txt")
+            with open(leak_file, "w", encoding="utf-8") as f:
+                f.write(synth_allow)
+            r_nongit_leak = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=dict(base_env, GITLEAKS_CONFIG=allow_all_cfg, GITLEAKS_CONFIG_TOML=allow_all_cfg),
+                capture_output=True, text=True, timeout=30,
+            )
+            os.unlink(leak_file)
+            self.assertNotEqual(r_nongit_leak.returncode, 0)
+            self.assertIn("leaks found", r_nongit_leak.stdout + r_nongit_leak.stderr)
+
+            # Git fixture: clean HEAD passes; untracked, unstaged edit, staged, and HEAD secrets are all caught; GIT_* scrubbed.
+            git_repo = self.make_fixture_repo(os.path.join(td, "git-fixture"))
+            git_env = dict(os.environ, GIT_AUTHOR_NAME="Michael C. Hurley", GIT_COMMITTER_NAME="Michael C. Hurley")
+            subprocess.run(["git", "-C", git_repo, "init", "-q", "-b", "main"], check=True, env=git_env)
+            subprocess.run(["git", "-C", git_repo, "config", "user.name", "Michael C. Hurley"], check=True, env=git_env)
+            subprocess.run(["git", "-C", git_repo, "config", "user.email", "test@example.com"], check=True, env=git_env)
+            subprocess.run(["git", "-C", git_repo, "add", "-A"], check=True, env=git_env)
+            subprocess.run(["git", "-C", git_repo, "commit", "-q", "-m", "Initial fixture"], check=True, env=git_env)
+
+            git_ci_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": git_repo})
+            r_git_ok = subprocess.run(["bash", self.CI_SCRIPT], env=git_ci_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_git_ok.returncode, 0, r_git_ok.stdout + r_git_ok.stderr)
+
+            # Untracked secret caught via copy_for_scan.
+            untracked = os.path.join(git_repo, "untracked.txt")
+            with open(untracked, "w", encoding="utf-8") as f:
+                f.write(synth_allow)
+            r_untracked = subprocess.run(["bash", self.CI_SCRIPT], env=git_ci_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r_untracked.returncode, 0)
+            self.assertIn("leaks found", r_untracked.stdout + r_untracked.stderr)
+
+            # Staged secret caught via gitleaks git --staged.
+            subprocess.run(["git", "-C", git_repo, "add", "untracked.txt"], check=True, env=git_env)
+            r_staged = subprocess.run(["bash", self.CI_SCRIPT], env=git_ci_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r_staged.returncode, 0)
+            self.assertIn("leaks found", r_staged.stdout + r_staged.stderr)
+
+            # Committed HEAD secret caught, and GIT_DIR/GIT_WORK_TREE scrubbing works in both directions.
+            subprocess.run(["git", "-C", git_repo, "commit", "-q", "-m", "Commit leak"], check=True, env=git_env)
+            r_head = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=dict(git_ci_env, GIT_DIR=os.path.join(REPO_ROOT, ".git"), GIT_WORK_TREE=REPO_ROOT),
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(r_head.returncode, 0)
+            self.assertIn("leaks found", r_head.stdout + r_head.stderr)
+
+            # Clean non-git fixture ignores poisoned GIT_DIR/GIT_WORK_TREE pointing at git_repo.
+            r_scrub = subprocess.run(
+                ["bash", self.CI_SCRIPT],
+                env=dict(base_env, GIT_DIR=os.path.join(git_repo, ".git"), GIT_WORK_TREE=git_repo),
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(r_scrub.returncode, 0, r_scrub.stdout + r_scrub.stderr)
 
 
 if __name__ == "__main__":
