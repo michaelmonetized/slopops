@@ -359,20 +359,143 @@ else:
 PY
 }
 
-CANON_HOME="$(validate_dir_py absdir "${HOME:-}" "HOME")"
+# Single-pass startup path validator (HOME, script/repo dirs, recursion guard,
+# caller TMPDIR, optional HOME/.cache, and /tmp pre-check) in one python3 call.
+bootstrap_paths_py() {
+  python3 -I -B - \
+    "${HOME:-}" \
+    "$SCRIPT_PARENT" \
+    "${SLOPOPS_CI_REPO_DIR:-}" \
+    "${FLEET_CI_REPO_DIR:-}" \
+    "${_SLOPOPS_CI_ACTIVE_REPO:-}" \
+    "${TMPDIR:-}" <<'PY'
+import os
+import stat
+import sys
+
+home_raw, script_parent, env_slop_repo, env_fleet_repo, active_repo, tmpdir_raw = sys.argv[1:7]
+
+
+def die(msg):
+    sys.stderr.write(f"ERROR [ci-local]: {msg}\n")
+    sys.exit(1)
+
+
+def validate_dir(mode, raw, label):
+    if not raw:
+        die(f"{label} is empty")
+    if "\n" in raw or "\r" in raw:
+        die(f"refusing newline in {label}")
+    trimmed = raw.rstrip("/") or "/"
+    if trimmed == "/":
+        die(f"refusing root directory as {label}")
+
+    if mode == "tmpdir":
+        if not os.path.isabs(trimmed):
+            die(f"{label} must be an absolute path: {raw}")
+        parts = [p for p in trimmed.split("/") if p]
+        if ".." in parts:
+            die(f"refusing '..' component in {label}: {raw}")
+        cur = ""
+        st = None
+        for part in parts:
+            cur = f"{cur}/{part}"
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                die(f"{label} path inaccessible ({cur}): {exc}")
+            if stat.S_ISLNK(st.st_mode):
+                die(f"refusing symlinked {label} or symlink component: {raw} ({cur})")
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            die(f"{label} is not a directory: {raw}")
+        canon = os.path.realpath(trimmed, strict=True)
+        norm = os.path.normpath(trimmed)
+        if "\n" in canon or "\r" in canon:
+            die(f"refusing newline in canonical {label}")
+        if canon != norm or canon == "/":
+            die(f"refusing {label} resolving through symlink or root: {raw} -> {canon}")
+        if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
+            die(f"{label} is not readable/writable/searchable: {raw}")
+        return canon
+
+    if mode == "absdir":
+        if not os.path.isabs(trimmed):
+            die(f"{label} must be an absolute path: {raw}")
+        if ".." in [p for p in trimmed.split("/") if p]:
+            die(f"refusing '..' component in {label}: {raw}")
+    try:
+        st = os.lstat(trimmed)
+    except OSError as exc:
+        die(f"{label} does not exist: {raw} ({exc})")
+    if stat.S_ISLNK(st.st_mode):
+        die(f"refusing symlink {label}: {raw}")
+    if not stat.S_ISDIR(st.st_mode):
+        die(f"{label} is not a directory: {raw}")
+    canon = os.path.realpath(trimmed, strict=True)
+    if "\n" in canon or "\r" in canon or canon == "/":
+        die(f"refusing invalid canonical {label}")
+    return canon
+
+
+canon_home = validate_dir("absdir", home_raw, "HOME")
+script_dir = validate_dir("dir", script_parent, "script directory")
+script_repo_dir = validate_dir("dir", os.path.join(script_dir, ".."), "script repository directory")
+raw_repo_dir = env_slop_repo or env_fleet_repo or script_repo_dir
+repo_dir = validate_dir("dir", raw_repo_dir, "repository directory")
+
+if active_repo == repo_dir:
+    die(f"Refusing nested recursive invocation on {repo_dir}")
+
+tmp_canon = ""
+if tmpdir_raw:
+    tmp_canon = validate_dir("tmpdir", tmpdir_raw, "TMPDIR")
+    if tmp_canon == repo_dir or tmp_canon.startswith(repo_dir + "/"):
+        die(f"Refusing TMPDIR inside repository directory: {tmp_canon} (repo: {repo_dir})")
+
+cache_canon = ""
+if not tmp_canon or not tmp_canon.startswith(canon_home + "/"):
+    cache_dir = os.path.join(canon_home, ".cache")
+    if cache_dir == repo_dir or cache_dir.startswith(repo_dir + "/"):
+        die(f"Refusing cache directory inside repository directory: {cache_dir}")
+    if os.path.islink(cache_dir):
+        die(f"Refusing symlinked cache directory: {cache_dir}")
+    if os.path.exists(cache_dir) and not os.path.isdir(cache_dir):
+        die(f"Cache path exists and is not a directory: {cache_dir}")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_canon = validate_dir("tmpdir", cache_dir, "cache directory")
+    if cache_canon == repo_dir or cache_canon.startswith(repo_dir + "/"):
+        die(f"Refusing cache directory inside repository directory: {cache_canon}")
+
+sys_tmp_canon = ""
+try:
+    st_tmp = os.lstat("/tmp")
+    if stat.S_ISDIR(st_tmp.st_mode) and not stat.S_ISLNK(st_tmp.st_mode):
+        c_tmp = os.path.realpath("/tmp", strict=True)
+        if c_tmp == "/tmp" and os.access(c_tmp, os.R_OK | os.W_OK | os.X_OK):
+            sys_tmp_canon = c_tmp
+except OSError:
+    sys_tmp_canon = ""
+
+for val in (canon_home, repo_dir, tmp_canon, cache_canon, sys_tmp_canon):
+    sys.stdout.write(f"={val}\n")
+PY
+}
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 [[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
 SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
-SCRIPT_DIR="$(validate_dir_py dir "$SCRIPT_PARENT" "script directory")"
-SCRIPT_REPO_DIR="$(validate_dir_py dir "$SCRIPT_DIR/.." "script repository directory")"
 
-RAW_REPO_DIR="${SLOPOPS_CI_REPO_DIR:-${FLEET_CI_REPO_DIR:-$SCRIPT_REPO_DIR}}"
-REPO_DIR="$(validate_dir_py dir "$RAW_REPO_DIR" "repository directory")"
+# Read batched validated paths synchronously from one python3 startup.
+bootstrap_out="$(bootstrap_paths_py)"
+mapfile -t _ci_boot_lines <<< "$bootstrap_out"
+(( ${#_ci_boot_lines[@]} == 5 )) || die "Failed to parse validated startup paths"
+CANON_HOME="${_ci_boot_lines[0]#=}"
+REPO_DIR="${_ci_boot_lines[1]#=}"
+tmp_canon="${_ci_boot_lines[2]#=}"
+cache_canon="${_ci_boot_lines[3]#=}"
+SYS_TMP_CANON="${_ci_boot_lines[4]#=}"
+unset bootstrap_out _ci_boot_lines
 
-if [[ "${_SLOPOPS_CI_ACTIVE_REPO:-}" == "$REPO_DIR" ]]; then
-  die "Refusing nested recursive invocation on $REPO_DIR"
-fi
 export _SLOPOPS_CI_ACTIVE_REPO="$REPO_DIR"
 
 # Validate caller TMPDIR BEFORE changing directory. Fail closed on invalid,
@@ -380,30 +503,28 @@ export _SLOPOPS_CI_ACTIVE_REPO="$REPO_DIR"
 # Adopt caller TMPDIR directly (never deleting it on exit) only when disk-backed
 # inside canonical $HOME; otherwise upgrade cleanly to a private 0700 dir under $CANON_HOME/.cache.
 use_caller_tmp=0
-if [[ -n "${TMPDIR:-}" ]]; then
-  tmp_canon="$(validate_dir_py tmpdir "$TMPDIR" "TMPDIR")"
-  if [[ "$tmp_canon" == "$REPO_DIR" || "$tmp_canon" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $tmp_canon (repo: $REPO_DIR)"
-  fi
+if [[ -n "$tmp_canon" && "$tmp_canon" == "$CANON_HOME/"* ]]; then
   tmp_fs="$(LC_ALL=C stat -f -c '%T' -- "$tmp_canon" 2>/dev/null || true)"
-  if [[ "$tmp_canon" == "$CANON_HOME/"* && -n "$tmp_fs" && "$tmp_fs" != "tmpfs" && "$tmp_fs" != "ramfs" ]]; then
+  if [[ -n "$tmp_fs" && "$tmp_fs" != "tmpfs" && "$tmp_fs" != "ramfs" ]]; then
     export TMPDIR="$tmp_canon"
     use_caller_tmp=1
   fi
 fi
 if (( use_caller_tmp == 0 )); then
-  cache_dir="$CANON_HOME/.cache"
-  if [[ "$cache_dir" == "$REPO_DIR" || "$cache_dir" == "$REPO_DIR/"* ]]; then
-    die "Refusing cache directory inside repository directory: $cache_dir"
-  fi
-  [[ ! -L "$cache_dir" ]] || die "Refusing symlinked cache directory: $cache_dir"
-  if [[ -e "$cache_dir" && ! -d "$cache_dir" ]]; then
-    die "Cache path exists and is not a directory: $cache_dir"
-  fi
-  mkdir -p -- "$cache_dir"
-  cache_canon="$(validate_dir_py tmpdir "$cache_dir" "cache directory")"
-  if [[ "$cache_canon" == "$REPO_DIR" || "$cache_canon" == "$REPO_DIR/"* ]]; then
-    die "Refusing cache directory inside repository directory: $cache_canon"
+  if [[ -z "$cache_canon" ]]; then
+    cache_dir="$CANON_HOME/.cache"
+    if [[ "$cache_dir" == "$REPO_DIR" || "$cache_dir" == "$REPO_DIR/"* ]]; then
+      die "Refusing cache directory inside repository directory: $cache_dir"
+    fi
+    [[ ! -L "$cache_dir" ]] || die "Refusing symlinked cache directory: $cache_dir"
+    if [[ -e "$cache_dir" && ! -d "$cache_dir" ]]; then
+      die "Cache path exists and is not a directory: $cache_dir"
+    fi
+    mkdir -p -- "$cache_dir"
+    cache_canon="$(validate_dir_py tmpdir "$cache_dir" "cache directory")"
+    if [[ "$cache_canon" == "$REPO_DIR" || "$cache_canon" == "$REPO_DIR/"* ]]; then
+      die "Refusing cache directory inside repository directory: $cache_canon"
+    fi
   fi
   old_umask="$(umask)"
   umask 077
@@ -465,7 +586,11 @@ detect_git_repo() {
     command -v git >/dev/null 2>&1 || die "Repository contains .git but git is not found on PATH"
     local git_top canon_top
     git_top="$(git rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
-    canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    if [[ "$git_top" == "$REPO_DIR" && ! -L "$git_top" && -d "$git_top" ]]; then
+      canon_top="$git_top"
+    else
+      canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    fi
     [[ "$canon_top" == "$REPO_DIR" ]] || die "git toplevel ($canon_top) does not match repository root ($REPO_DIR)"
     IN_GIT_REPO=1
   fi
@@ -494,24 +619,21 @@ check_no_gitleaks_overrides() {
 
   detect_git_repo
   if (( IN_GIT_REPO == 1 )); then
-    python3 -I -B - <<'PY'
-import subprocess
-import sys
-
-proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
-bad = []
-for raw in proc.stdout.split(b"\0"):
-    if not raw:
-        continue
-    rel = raw.decode("utf-8", errors="replace")
-    if any(p in (".gitleaks.toml", ".gitleaksignore") for p in rel.split("/")):
-        bad.append(rel)
-if bad:
-    sys.stderr.write("ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n")
-    for item in bad:
-        sys.stderr.write(f"  {item}\n")
-    sys.exit(1)
-PY
+    local tracked_list="$TMP_WORK/git-ls-files.nul"
+    git ls-files -z > "$tracked_list"
+    local rel bad_found=0
+    while IFS= read -r -d '' rel; do
+      case "/$rel/" in
+        */.gitleaks.toml/*|*/.gitleaksignore/*)
+          if (( bad_found == 0 )); then
+            printf 'ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n' >&2
+            bad_found=1
+          fi
+          printf '  %s\n' "$rel" >&2
+          ;;
+      esac
+    done < "$tracked_list"
+    (( bad_found == 0 )) || return 1
   fi
 
   printf 'No gitleaks override files found.\n'
@@ -742,7 +864,11 @@ run_gitleaks_scan() {
       \( -type d \( -name '.git' -o -path './target' -o -name 'node_modules' -o -name '.next' -o -name '.turbo' -o -name '.venv' \) -prune \) \
       -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked"
 
-    copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+    if [[ -s "$wt_tracked" || -s "$wt_untracked" ]]; then
+      copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+    else
+      copied=0
+    fi
     if (( copied > 0 )); then
       printf 'Scanning %d unstaged/untracked working-tree file(s) with gitleaks dir...\n' "$copied"
       run_gitleaks_dir -- "$TMP_WORK/wt-scan"
@@ -777,17 +903,17 @@ detect_git_repo
 printf '[ci-local] repo=%s strict=%d gitleaks=%d tmpdir=%s\n' \
   "$REPO_DIR" "$STRICT" "$((1 - SKIP_GITLEAKS))" "$TMPDIR"
 
-discover_files() {
-  local kind="$1"
-  local out_file="$2"
-  python3 -I -B - "$kind" "$IN_GIT_REPO" "$out_file" <<'PY'
+discover_all_files() {
+  local bash_out="$1"
+  local py_out="$2"
+  local qml_out="$3"
+  python3 -I -B - "$IN_GIT_REPO" "$bash_out" "$py_out" "$qml_out" <<'PY'
 import os
 import subprocess
 import sys
 
-kind = sys.argv[1]
-in_git = sys.argv[2] == "1"
-out_file = sys.argv[3]
+in_git = sys.argv[1] == "1"
+bash_out, py_out, qml_out = sys.argv[2:5]
 skip_dirs = {".git", "dist", "node_modules", "target", ".venv", "__pycache__"}
 
 candidates = []
@@ -812,42 +938,35 @@ else:
             rel = os.path.join(root, name)
             candidates.append(rel if rel.startswith("./") else "./" + rel)
 
-found = []
+bash_found, py_found, qml_found = [], [], []
 for path in sorted(set(candidates)):
     if os.path.islink(path) or not os.path.isfile(path):
         continue
     base = os.path.basename(path)
-    if kind == "bash":
-        if base.endswith(".sh"):
-            found.append(path)
-            continue
-        try:
-            with open(path, "rb") as f:
-                first = f.readline(128)
-        except OSError:
-            continue
-        if first.startswith(b"#!") and b"bash" in first:
-            found.append(path)
-    elif kind == "python":
-        if base.endswith(".py"):
-            found.append(path)
-            continue
-        try:
-            with open(path, "rb") as f:
-                first = f.readline(128)
-        except OSError:
-            continue
-        if first.startswith(b"#!") and b"python3" in first:
-            found.append(path)
-    elif kind == "qml":
-        if base.endswith(".qml"):
-            found.append(path)
-    else:
-        raise ValueError(f"Unknown discovery kind: {kind}")
+    if base.endswith(".qml"):
+        qml_found.append(path)
+        continue
+    if base.endswith(".sh"):
+        bash_found.append(path)
+        continue
+    if base.endswith(".py"):
+        py_found.append(path)
+        continue
+    try:
+        with open(path, "rb") as f:
+            first = f.readline(128)
+    except OSError:
+        continue
+    if first.startswith(b"#!"):
+        if b"bash" in first:
+            bash_found.append(path)
+        if b"python3" in first:
+            py_found.append(path)
 
-with open(out_file, "wb") as out:
-    for p in found:
-        out.write(os.fsencode(p) + b"\0")
+for out_path, items in ((bash_out, bash_found), (py_out, py_found), (qml_out, qml_found)):
+    with open(out_path, "wb") as out:
+        for p in items:
+            out.write(os.fsencode(p) + b"\0")
 PY
 }
 
@@ -932,8 +1051,10 @@ check_zero_symlinks() {
 }
 run_stage "zero symlinks" check_zero_symlinks
 
+# Single-pass discovery of Bash, Python, and QML files.
+discover_all_files "$TMP_WORK/bash.lst" "$TMP_WORK/python.lst" "$TMP_WORK/qml.lst"
+
 # Stage 3: Bash syntax checks (+ optional shellcheck)
-discover_files bash "$TMP_WORK/bash.lst"
 declare -a sh_files=()
 mapfile -d '' sh_files < "$TMP_WORK/bash.lst"
 (( ${#sh_files[@]} > 0 )) || die "No Bash scripts found in $REPO_DIR"
@@ -956,7 +1077,6 @@ if command -v shellcheck >/dev/null 2>&1; then
 fi
 
 # Stage 4: Python syntax checks (no bytecode written into repo)
-discover_files python "$TMP_WORK/python.lst"
 declare -a py_files=()
 mapfile -d '' py_files < "$TMP_WORK/python.lst"
 (( ${#py_files[@]} > 0 )) || die "No Python scripts found in $REPO_DIR"
@@ -977,7 +1097,6 @@ else
 fi
 
 # Stage 6: Qt6 QML syntax lint (when Qt6 qmllint is installed)
-discover_files qml "$TMP_WORK/qml.lst"
 declare -a qml_files=()
 mapfile -d '' qml_files < "$TMP_WORK/qml.lst"
 (( ${#qml_files[@]} > 0 )) || die "No QML files found in $REPO_DIR"
@@ -1036,7 +1155,10 @@ fi
 # stays well under Linux's 108-byte sockaddr_un.sun_path limit under fleet-ci/run-ci.sh.
 unittest_tmp="$TMPDIR"
 if (( $(byte_len "$unittest_tmp") > 40 )); then
-  sys_tmp_canon="$(validate_dir_py tmpdir "/tmp" "/tmp")"
+  sys_tmp_canon="${SYS_TMP_CANON:-}"
+  if [[ -z "$sys_tmp_canon" ]]; then
+    sys_tmp_canon="$(validate_dir_py tmpdir "/tmp" "/tmp")"
+  fi
   if [[ "$sys_tmp_canon" == "$REPO_DIR" || "$sys_tmp_canon" == "$REPO_DIR/"* ]]; then
     die "Refusing unittest TMPDIR inside repository directory: $sys_tmp_canon"
   fi
