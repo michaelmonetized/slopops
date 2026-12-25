@@ -60,7 +60,7 @@ REMOTE_ALLOWED_KEYS = frozenset({
 
 # Runs ON the target machine (python3 -, stdin). Standard library only.
 PROBE = r'''
-import json, os, shutil, socket, stat, subprocess, sys, time, urllib.parse, urllib.request, urllib.error
+import http.client, json, os, shutil, socket, stat, subprocess, sys, time, urllib.parse
 mint = sys.argv[1:2] == ["1"]
 deadline = time.monotonic() + 18.0
 MAX_BYTES = 5 * 1024 * 1024
@@ -182,36 +182,82 @@ def mint_token():
         return None
 class Unauthorized(Exception):
     pass
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(newurl, code, "redirects disabled", headers, fp)
 class Mcp:
     def __init__(self, token):
-        self.token, self.sid, self.n = token, None, 0
-        self.opener = urllib.request.build_opener(NoRedirect)
+        p = urllib.parse.urlsplit(origin)
+        self.scheme = p.scheme
+        self.host = p.hostname
+        self.port = p.port or (443 if p.scheme == "https" else 80)
+        self.path = (p.path.rstrip("/") or "") + "/mcp"
+        self.token, self.sid, self.n, self.conn = token, None, 0, None
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except OSError:
+                pass
+            self.conn = None
+    def _ensure_conn(self, timeout):
+        if self.conn is None:
+            cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+            self.conn = cls(self.host, self.port, timeout=timeout)
+        else:
+            self.conn.timeout = timeout
+            if self.conn.sock is not None:
+                self.conn.sock.settimeout(timeout)
+        return self.conn
     def post(self, body):
-        t_left = remaining(8.0)
-        if t_left <= 0:
-            raise TimeoutError("probe deadline exceeded")
-        h = {"authorization": "Bearer " + self.token, "content-type": "application/json",
-             "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18"}
-        if self.sid:
-            h["mcp-session-id"] = self.sid
-        try:
-            r = self.opener.open(urllib.request.Request(origin + "/mcp", json.dumps(body).encode(), h), timeout=t_left)
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                raise Unauthorized()
-            raise
-        with r:
-            self.sid = r.headers.get("mcp-session-id") or self.sid
-            raw_bytes = r.read(MAX_BYTES + 1)
-            if len(raw_bytes) > MAX_BYTES:
-                raise RuntimeError("MCP response too large")
+        payload = json.dumps(body).encode()
+        for attempt in range(2):
+            t_left = remaining(8.0)
+            if t_left <= 0:
+                raise TimeoutError("probe deadline exceeded")
+            h = {"authorization": "Bearer " + self.token, "content-type": "application/json",
+                 "accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-06-18",
+                 "connection": "keep-alive"}
+            if self.sid:
+                h["mcp-session-id"] = self.sid
+            reused = self.conn is not None and self.conn.sock is not None
+            conn = self._ensure_conn(t_left)
+            try:
+                conn.request("POST", self.path, body=payload, headers=h)
+                r = conn.getresponse()
+                status = r.status
+                sid_hdr = r.getheader("mcp-session-id")
+                cl = r.getheader("content-length")
+                ct = (r.getheader("content-type") or "").lower()
+                if status == 401:
+                    r.read(4096)
+                    self.close()
+                    raise Unauthorized()
+                if status not in (200, 202):
+                    r.read(4096)
+                    self.close()
+                    raise RuntimeError("HTTP %d" % status)
+                if cl and cl.strip().isascii() and cl.strip().isdigit() and int(cl.strip()) > MAX_BYTES:
+                    self.close()
+                    raise RuntimeError("MCP response too large")
+                raw_bytes = r.read(MAX_BYTES + 1)
+                if len(raw_bytes) > MAX_BYTES:
+                    self.close()
+                    raise RuntimeError("MCP response too large")
+                if (r.getheader("connection") or "").lower() == "close" or r.will_close:
+                    self.close()
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+                self.close()
+                if attempt == 0 and reused:
+                    continue
+                raise
+            except Unauthorized:
+                raise
+            except Exception:
+                self.close()
+                raise
+            self.sid = sid_hdr or self.sid
             raw = raw_bytes.decode("utf-8", "replace")
             if not raw.strip():
                 return None
-            if r.headers.get("content-type", "").lower().startswith("text/event-stream"):
+            if ct.startswith("text/event-stream"):
                 for line in raw.splitlines():
                     if line.startswith("data:"):
                         m = json.loads(line[5:])
@@ -232,41 +278,80 @@ class Mcp:
         return res.get("structuredContent") or json.loads(res["content"][0]["text"])
 def probe(token):
     mcp = Mcp(token)
-    mcp.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                           "clientInfo": {"name": "slopops-t3envs", "version": "0.1.0"}})
-    mcp.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    env = mcp.call("t3_environment_read", {})
-    out.update({"label": env.get("label"), "version": env.get("serverVersion"),
-                "environmentId": env.get("environmentId"), "platform": env.get("platform")})
-    projects, cursor, seen_cursors = [], None, set()
-    for _ in range(MAX_PAGES):
-        if remaining(1.0) <= 0:
-            break
-        a = {"limit": 100}
-        if cursor is not None:
-            a["cursor"] = cursor
-        page = mcp.call("t3_project_list", a)
-        projects += [p for p in page.get("projects", []) if not p.get("deletedAt")]
-        cursor = page.get("nextCursor")
-        if cursor is None or cursor in seen_cursors:
-            break
-        seen_cursors.add(cursor)
-    active, rows = 0, []
-    for p in projects[:MAX_THREAD_PROJECTS]:
-        if remaining(1.0) <= 0:
-            break
-        try:
-            n = int(mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1}).get("total") or 0)
-        except (TimeoutError, socket.timeout):
-            break
-        except urllib.error.URLError as ue:
-            if isinstance(ue.reason, (TimeoutError, socket.timeout)):
+    try:
+        mcp.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                               "clientInfo": {"name": "slopops-t3envs", "version": "0.1.0"}})
+        mcp.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        env = mcp.call("t3_environment_read", {})
+        out.update({"label": env.get("label"), "version": env.get("serverVersion"),
+                    "environmentId": env.get("environmentId"), "platform": env.get("platform")})
+        projects, cursor, seen_cursors = [], None, set()
+        for _ in range(MAX_PAGES):
+            if remaining(1.0) <= 0:
                 break
-            raise
-        active += n
-        rows.append({"id": p["id"], "title": p.get("title") or "", "root": p.get("workspaceRoot") or "", "active": n})
-    rows.sort(key=lambda r: (-r["active"], r["title"].lower()))
-    out.update({"t3": "ok", "projects": rows[:30], "projectCount": len(projects), "active": active})
+            a = {"limit": 100}
+            if cursor is not None:
+                a["cursor"] = cursor
+            page = mcp.call("t3_project_list", a)
+            projects += [p for p in page.get("projects", []) if not p.get("deletedAt")]
+            cursor = page.get("nextCursor")
+            if cursor is None or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+        active_by_proj = None
+        if projects:
+            try:
+                counts, t_cursor, t_seen, complete = {}, None, set(), True
+                for _ in range(MAX_PAGES):
+                    if remaining(1.0) <= 0:
+                        complete = False
+                        break
+                    ta = {"allProjects": True, "statuses": ACTIVE, "settled": False, "limit": 100}
+                    if t_cursor is not None:
+                        ta["cursor"] = t_cursor
+                    tpage = mcp.call("t3_thread_list", ta)
+                    threads = tpage.get("threads") if isinstance(tpage, dict) else None
+                    if not isinstance(threads, list):
+                        complete = False
+                        break
+                    for th in threads:
+                        if isinstance(th, dict):
+                            pid = th.get("projectId")
+                            if pid:
+                                counts[pid] = counts.get(pid, 0) + 1
+                    t_cursor = tpage.get("nextCursor")
+                    if t_cursor is None or t_cursor in t_seen:
+                        break
+                    t_seen.add(t_cursor)
+                else:
+                    if t_cursor is not None:
+                        complete = False
+                if complete:
+                    active_by_proj = counts
+            except Unauthorized:
+                raise
+            except Exception:
+                active_by_proj = None
+        active, rows = 0, []
+        if active_by_proj is not None:
+            for p in projects[:MAX_THREAD_PROJECTS]:
+                n = active_by_proj.get(p["id"], 0)
+                active += n
+                rows.append({"id": p["id"], "title": p.get("title") or "", "root": p.get("workspaceRoot") or "", "active": n})
+        else:
+            for p in projects[:MAX_THREAD_PROJECTS]:
+                if remaining(1.0) <= 0:
+                    break
+                try:
+                    n = int(mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1}).get("total") or 0)
+                except (TimeoutError, socket.timeout):
+                    break
+                active += n
+                rows.append({"id": p["id"], "title": p.get("title") or "", "root": p.get("workspaceRoot") or "", "active": n})
+        rows.sort(key=lambda r: (-r["active"], r["title"].lower()))
+        out.update({"t3": "ok", "projects": rows[:30], "projectCount": len(projects), "active": active})
+    finally:
+        mcp.close()
 ACTIVE = __ACTIVE__
 token = read_token() or mint_token()
 if not token:
@@ -415,18 +500,50 @@ async function probe(token) {
     if (cursor === null || cursor === undefined || seenCursors.has(cursor)) break;
     seenCursors.add(cursor);
   }
-  let active = 0; const rows = [];
-  for (const p of projects.slice(0, MAX_THREAD_PROJECTS)) {
-    if (remaining(1000) <= 0) break;
-    let t;
+  let activeByProj = null;
+  if (projects.length > 0) {
     try {
-      t = await call("t3_thread_list", { projectId: p.id, statuses: ACTIVE, settled: false, limit: 1 });
+      const counts = Object.create(null);
+      let tCursor = null; const tSeen = new Set(); let complete = true;
+      for (let i = 0; i < MAX_PAGES; i++) {
+        if (remaining(1000) <= 0) { complete = false; break; }
+        const ta = { allProjects: true, statuses: ACTIVE, settled: false, limit: 100 };
+        if (tCursor !== null && tCursor !== undefined) ta.cursor = tCursor;
+        const tpage = await call("t3_thread_list", ta);
+        if (!tpage || !Array.isArray(tpage.threads)) { complete = false; break; }
+        for (const th of tpage.threads) {
+          if (th && th.projectId) counts[th.projectId] = (counts[th.projectId] || 0) + 1;
+        }
+        tCursor = tpage.nextCursor;
+        if (tCursor === null || tCursor === undefined || tSeen.has(tCursor)) break;
+        tSeen.add(tCursor);
+      }
+      if (tCursor !== null && tCursor !== undefined && !tSeen.has(tCursor)) complete = false;
+      if (complete) activeByProj = counts;
     } catch (e) {
-      if (e && (e.name === "TimeoutError" || e.name === "AbortError" || String(e.message || "").includes("deadline"))) break;
-      throw e;
+      if (e instanceof Unauthorized) throw e;
+      activeByProj = null;
     }
-    const k = Math.trunc(Number(t.total)) || 0; active += k;
-    rows.push({ id: p.id, title: p.title || "", root: p.workspaceRoot || "", active: k });
+  }
+  let active = 0; const rows = [];
+  if (activeByProj !== null) {
+    for (const p of projects.slice(0, MAX_THREAD_PROJECTS)) {
+      const k = activeByProj[p.id] || 0; active += k;
+      rows.push({ id: p.id, title: p.title || "", root: p.workspaceRoot || "", active: k });
+    }
+  } else {
+    for (const p of projects.slice(0, MAX_THREAD_PROJECTS)) {
+      if (remaining(1000) <= 0) break;
+      let t;
+      try {
+        t = await call("t3_thread_list", { projectId: p.id, statuses: ACTIVE, settled: false, limit: 1 });
+      } catch (e) {
+        if (e && (e.name === "TimeoutError" || e.name === "AbortError" || String(e.message || "").includes("deadline"))) break;
+        throw e;
+      }
+      const k = Math.trunc(Number(t.total)) || 0; active += k;
+      rows.push({ id: p.id, title: p.title || "", root: p.workspaceRoot || "", active: k });
+    }
   }
   rows.sort((a, b) => b.active - a.active || a.title.toLowerCase().localeCompare(b.title.toLowerCase()));
   Object.assign(out, { t3: "ok", projects: rows.slice(0, 30), projectCount: projects.length, active });
@@ -580,6 +697,24 @@ def reachable_target(node):
     return targets[0]
 
 
+def _same_ip_transport_failure(target, next_target, msg):
+    """True when target already timed out / was unreachable on port 22 to next_target IP."""
+    if not target or not next_target or target == next_target or not valid_ip(next_target):
+        return False
+    low = (msg or "").lower()
+    if "port 22:" not in low:
+        return False
+    if not any(k in low for k in ("connection timed out", "no route to host", "network is unreachable")):
+        return False
+    if next_target in (msg or ""):
+        return True
+    try:
+        addrs = {ai[4][0] for ai in socket.getaddrinfo(target, None)}
+    except OSError:
+        return False
+    return next_target in addrs
+
+
 def run_probe(node, mint):
     args = ["1" if mint else "0"]
     if node["self"]:
@@ -594,7 +729,7 @@ def run_probe(node, mint):
         attempts = [(t, [ssh_bin, *SSH_OPTS, "--", t, PY_LAUNCH % args[0]]) for t in targets]
 
     r, target, msg = None, None, "ssh failed"
-    for target, cmd in attempts:
+    for idx, (target, cmd) in enumerate(attempts):
         try:
             r = subprocess.run(cmd, input=PROBE, capture_output=True, text=True, timeout=25)
             if r.returncode == 97 and target is not None:
@@ -612,6 +747,8 @@ def run_probe(node, mint):
         if r.returncode == 255 and target is not None:
             msg = (r.stderr.strip().splitlines() or ["ssh failed"])[-1]
             r = None
+            if idx + 1 < len(attempts) and _same_ip_transport_failure(target, attempts[idx + 1][0], msg):
+                break
             continue
         break
 

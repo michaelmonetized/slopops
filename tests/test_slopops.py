@@ -1299,6 +1299,98 @@ print(json.dumps({
                 self.assertEqual(r_stop.returncode, 1)
                 self.assertIn("Stopped", r_stop.stderr)
 
+                # Batch allProjects:true reduces N+1 t3_thread_list calls to 1 in both PROBE and PROBE_JS.
+                batch_thread_calls = []
+
+                def batch_mcp_handler(req):
+                    body = json.loads(req["body"] or "{}")
+                    method = body.get("method")
+                    rid = body.get("id")
+                    if method == "initialize":
+                        return 200, {"mcp-session-id": "sess-batch"}, {"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}
+                    if method == "notifications/initialized":
+                        return 202, {}, b""
+                    params = body.get("params") or {}
+                    name = params.get("name")
+                    args = params.get("arguments") or {}
+                    if name == "t3_environment_read":
+                        res = {"label": "batchbox", "serverVersion": "1.0", "environmentId": "eb", "platform": "linux"}
+                    elif name == "t3_project_list":
+                        res = {
+                            "projects": [{"id": f"p{i}", "title": f"proj-{i}", "workspaceRoot": f"/tmp/p{i}"} for i in range(10)],
+                            "nextCursor": None,
+                        }
+                    else:
+                        batch_thread_calls.append(args)
+                        res = {
+                            "total": 3,
+                            "threads": [
+                                {"id": "t1", "projectId": "p2"},
+                                {"id": "t2", "projectId": "p2"},
+                                {"id": "t3", "projectId": "p7"},
+                            ],
+                            "nextCursor": None,
+                        }
+                    return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": res}}
+
+                with MockHttpServer(batch_mcp_handler) as batch_srv:
+                    t3_batch = os.path.join(td, "t3home-batch")
+                    os.makedirs(os.path.join(t3_batch, "userdata"), exist_ok=True)
+                    with open(os.path.join(t3_batch, "userdata", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": batch_srv.url}, f)
+                    with open(tok_file, "w", encoding="utf-8") as f:
+                        f.write("minted-valid-token\n")
+                    os.chmod(tok_file, 0o600)
+                    env_batch = dict(env, T3CODE_HOME=t3_batch)
+
+                    for runner_cmd, probe_src in (
+                        ([sys.executable, "-B", "-", "0"], t3m.PROBE),
+                        *(([node_bin, "-", "0"], t3m.PROBE_JS) for _ in ([1] if node_bin else [])),
+                    ):
+                        batch_thread_calls.clear()
+                        rb = subprocess.run(runner_cmd, input=probe_src, env=env_batch, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(rb.returncode, 0, rb.stderr)
+                        db = json.loads(rb.stdout.strip().splitlines()[-1])
+                        self.assertEqual(db["t3"], "ok", db)
+                        self.assertEqual(db["projectCount"], 10)
+                        self.assertEqual(db["active"], 3)
+                        self.assertEqual(len(batch_thread_calls), 1, f"expected 1 batched t3_thread_list call, got {len(batch_thread_calls)}")
+                        self.assertTrue(batch_thread_calls[0].get("allProjects"))
+                        by_id = {p["id"]: p["active"] for p in db["projects"]}
+                        self.assertEqual(by_id["p2"], 2)
+                        self.assertEqual(by_id["p7"], 1)
+                        self.assertEqual(by_id["p0"], 0)
+
+                # Same-IP port 22 timeout skips redundant 2nd SSH attempt; custom port still retries.
+                self.assertTrue(t3m._same_ip_transport_failure(
+                    "peerhost", "100.64.0.9", "ssh: connect to host 100.64.0.9 port 22: Connection timed out"
+                ))
+                self.assertFalse(t3m._same_ip_transport_failure(
+                    "peerhost", "100.64.0.9", "ssh: connect to host 100.64.0.9 port 2222: Connection timed out"
+                ))
+                self.assertFalse(t3m._same_ip_transport_failure(
+                    "peerhost", "100.64.0.9", "Permission denied (publickey)."
+                ))
+                ssh_retry_log = os.path.join(td, "ssh-retry.log")
+                write_executable(
+                    os.path.join(stub_bin, "ssh"),
+                    f"""#!/usr/bin/env python3
+import sys
+with open({ssh_retry_log!r}, "a") as f:
+    f.write(sys.argv[sys.argv.index("--") + 1] + "\\n")
+sys.stderr.write("ssh: connect to host 100.64.0.9 port 22: Connection timed out\\n")
+sys.exit(255)
+""",
+                )
+                d_to = json.loads(subprocess.run(
+                    ["python3", "-B", f"{SCRIPTS_DIR}/t3envs", "list", "--json"],
+                    env=env, capture_output=True, text=True,
+                ).stdout)
+                self.assertEqual({e["ip"]: e for e in d_to["envs"]}["100.64.0.9"]["t3"], "unreachable")
+                with open(ssh_retry_log, "r", encoding="utf-8") as f:
+                    attempts_logged = f.read().splitlines()
+                self.assertEqual(attempts_logged, ["peerhost"], f"expected single SSH attempt, got {attempts_logged}")
+
 
 class TestInstallUninstall(unittest.TestCase):
     def test_install_uninstall_idempotent_safety_and_spaces(self):
