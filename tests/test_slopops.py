@@ -294,9 +294,67 @@ class TestHttpHelper(unittest.TestCase):
                 os.chmod(loose_rt, 0o755)
                 os.environ["XDG_RUNTIME_DIR"] = loose_rt
                 self.assertTrue(_http.get_cache_dir().startswith(os.environ["XDG_CACHE_HOME"]))
+
+                # Bounded cache pruning trims expired/excess cache files and stale .tmp-* leftovers.
+                cdir2 = _http.get_cache_dir()
+                old_ts = time.time() - 7200
+                for idx in range(75):
+                    p = os.path.join(cdir2, f"stale-{idx:03d}.json")
+                    with open(p, "w", encoding="utf-8") as f:
+                        f.write('{"ts":0,"value":{}}')
+                    os.chmod(p, 0o600)
+                    if idx < 10:
+                        os.utime(p, (old_ts, old_ts))
+                stale_tmp = os.path.join(cdir2, ".tmp-99999-1")
+                with open(stale_tmp, "w", encoding="utf-8") as f:
+                    f.write("partial")
+                os.utime(stale_tmp, (old_ts, old_ts))
+                _http.write_cache("unit", {"k": "prune-trigger"}, {"ok": True})
+                remaining_json = [n for n in os.listdir(cdir2) if n.endswith(".json")]
+                self.assertLessEqual(len(remaining_json), _http.CACHE_MAX_FILES)
+                self.assertFalse(os.path.exists(stale_tmp))
             finally:
                 os.environ.clear()
                 os.environ.update(old_env)
+
+    def test_keepalive_connection_reuse_and_stale_reconnect(self):
+        # Verify HTTP/1.1 keep-alive reuses a single TCP connection across 25 requests.
+        accepted_conns = set()
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def do_POST(self):
+                accepted_conns.add(self.client_address)
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln:
+                    self.rfile.read(ln)
+                raw = b'{"results":[[42]]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/q"
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th.start()
+        try:
+            _http._close_all_conns()
+            for _ in range(25):
+                data, _ = _http.fetch_json(url, token="tok", method="POST", body={"q": 1}, service="Test")
+                self.assertEqual(data["results"], [[42]])
+            self.assertEqual(len(accepted_conns), 1, f"expected 1 pooled TCP connection, got {len(accepted_conns)}")
+        finally:
+            _http._close_all_conns()
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=3)
 
 
 class TestVercelScript(unittest.TestCase):

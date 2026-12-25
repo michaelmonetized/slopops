@@ -1,12 +1,16 @@
-"""Shared stdlib HTTP, URL-validation, error-sanitization, and safe cache helpers."""
+"""Shared stdlib HTTP (keep-alive pooled), URL-validation, error-sanitization, and safe cache helpers."""
 
+import atexit
+import collections
 import email.utils
 import hashlib
 import http.client
 import json
 import os
 import socket
+import ssl
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -14,6 +18,98 @@ import urllib.request
 
 USER_AGENT = "slopops/0.1.0"
 MAX_BYTES = 10 * 1024 * 1024  # 10 MiB
+MAX_REDIRECTS = 10
+MAX_POOL_PER_ORIGIN = 4
+CACHE_PRUNE_THRESHOLD = 32
+CACHE_MAX_FILES = 64
+CACHE_MAX_AGE_SECONDS = 3600
+CACHE_TMP_MAX_AGE_SECONDS = 300
+
+_POOL_LOCK = threading.Lock()
+_CONN_POOL = {}
+_SSL_CONTEXT = None
+
+
+def _get_ssl_context():
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+class _NoDelayHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        if self.sock is not None:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+
+class _NoDelayHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        if self.sock is not None:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+
+def _acquire_conn(scheme, host, port, timeout):
+    key = (scheme, host.lower(), port)
+    with _POOL_LOCK:
+        dq = _CONN_POOL.get(key)
+        if dq:
+            conn = dq.popleft()
+            conn.timeout = timeout
+            if conn.sock is not None:
+                try:
+                    conn.sock.settimeout(timeout)
+                except OSError:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    conn = None
+            if conn is not None:
+                return conn, True
+    if scheme == "https":
+        return _NoDelayHTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context()), False
+    return _NoDelayHTTPConnection(host, port, timeout=timeout), False
+
+
+def _release_conn(scheme, host, port, conn):
+    key = (scheme, host.lower(), port)
+    with _POOL_LOCK:
+        dq = _CONN_POOL.get(key)
+        if dq is None:
+            dq = collections.deque()
+            _CONN_POOL[key] = dq
+        if len(dq) < MAX_POOL_PER_ORIGIN:
+            dq.append(conn)
+            return
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _close_all_conns():
+    with _POOL_LOCK:
+        pools = list(_CONN_POOL.values())
+        _CONN_POOL.clear()
+    for dq in pools:
+        while dq:
+            c = dq.popleft()
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
+atexit.register(_close_all_conns)
 
 
 class HttpError(Exception):
@@ -158,6 +254,7 @@ def fetch_json(
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
+        "Connection": "keep-alive",
     }
     if token is not None:
         tok = validate_token(token, label=f"{service} token")
@@ -169,42 +266,136 @@ def fetch_json(
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
-    eff_timeout = float(timeout)
-    if deadline is not None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.1:
-            raise HttpError(f"{service} request timed out")
-        eff_timeout = min(eff_timeout, remaining)
+    cur_url = str(url)
+    cur_method = method
+    cur_data = data
+    cur_headers = dict(headers)
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(SafeRedirectHandler)
+    raw = None
+    resp_headers = None
 
-    try:
-        with opener.open(req, timeout=eff_timeout) as resp:
-            cl = resp.headers.get("Content-Length")
-            if cl and cl.strip().isascii() and cl.strip().isdigit():
-                if int(cl.strip()) > max_bytes:
+    for _redirect_step in range(MAX_REDIRECTS + 1):
+        try:
+            parts = urllib.parse.urlsplit(cur_url)
+            port = _effective_port(parts)
+        except ValueError:
+            raise HttpError(f"{service} request failed: malformed URL")
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise HttpError(f"{service} request failed: disallowed URL scheme")
+
+        req_target = parts.path or "/"
+        if parts.query:
+            req_target = f"{req_target}?{parts.query}"
+
+        status = None
+        resp_headers = None
+        raw = None
+
+        for attempt in range(2):
+            eff_timeout = float(timeout)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.1:
+                    raise HttpError(f"{service} request timed out")
+                eff_timeout = min(eff_timeout, remaining)
+
+            conn, reused = _acquire_conn(parts.scheme, parts.hostname, port, eff_timeout)
+            try:
+                conn.request(cur_method, req_target, body=cur_data, headers=cur_headers)
+                resp = conn.getresponse()
+                status = resp.status
+                resp_headers = resp.headers
+
+                if status in (301, 302, 303, 307, 308) and resp_headers.get("Location"):
+                    try:
+                        resp.read(65536)
+                    except OSError:
+                        pass
+                    if resp.will_close or (resp_headers.get("Connection") or "").lower() == "close":
+                        conn.close()
+                    else:
+                        _release_conn(parts.scheme, parts.hostname, port, conn)
+                    break
+
+                if status >= 400:
+                    try:
+                        resp.read(4096)
+                    except OSError:
+                        pass
+                    conn.close()
+                    retry_after = parse_retry_after(resp_headers) if status in (429, 503) else None
+                    if status == 429 and retry_after is None:
+                        retry_after = 60
+                    msg = _map_http_status(service, status, retry_after=retry_after, hints=status_hints)
+                    raise HttpError(msg, status=status, retry_after=retry_after)
+
+                cl = resp_headers.get("Content-Length")
+                if cl and cl.strip().isascii() and cl.strip().isdigit():
+                    if int(cl.strip()) > max_bytes:
+                        conn.close()
+                        raise HttpError(f"{service} response too large")
+                raw = resp.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    conn.close()
                     raise HttpError(f"{service} response too large")
-            raw = resp.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise HttpError(f"{service} response too large")
-            resp_headers = resp.headers
-    except HttpError:
-        raise
-    except urllib.error.HTTPError as e:
-        retry_after = parse_retry_after(e.headers) if e.code in (429, 503) else None
-        if e.code == 429 and retry_after is None:
-            retry_after = 60
-        msg = _map_http_status(service, e.code, retry_after=retry_after, hints=status_hints)
-        raise HttpError(msg, status=e.code, retry_after=retry_after)
-    except (TimeoutError, socket.timeout):
-        raise HttpError(f"{service} request timed out")
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, (TimeoutError, socket.timeout)):
-            raise HttpError(f"{service} request timed out")
-        raise HttpError(sanitize_error(f"{service} request failed: {e.reason}", secrets))
-    except (OSError, http.client.HTTPException) as e:
-        raise HttpError(sanitize_error(f"{service} request failed: {e}", secrets))
+
+                if resp.will_close or (resp_headers.get("Connection") or "").lower() == "close":
+                    conn.close()
+                else:
+                    _release_conn(parts.scheme, parts.hostname, port, conn)
+                break
+            except HttpError:
+                raise
+            except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as e:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if attempt == 0 and reused:
+                    continue
+                raise HttpError(sanitize_error(f"{service} request failed: {e}", secrets))
+            except (TimeoutError, socket.timeout):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise HttpError(f"{service} request timed out")
+            except (OSError, http.client.HTTPException) as e:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise HttpError(sanitize_error(f"{service} request failed: {e}", secrets))
+
+        if status in (301, 302, 303, 307, 308) and resp_headers and resp_headers.get("Location"):
+            if _redirect_step >= MAX_REDIRECTS:
+                raise HttpError(f"{service} request failed: too many redirects")
+            resolved = urllib.parse.urljoin(cur_url, resp_headers.get("Location"))
+            try:
+                new_p = urllib.parse.urlsplit(resolved)
+                new_port = _effective_port(new_p)
+            except ValueError:
+                raise HttpError(f"{service} request failed: malformed redirect URL")
+            if new_p.scheme not in ("http", "https"):
+                raise HttpError(f"{service} request failed: redirect to disallowed scheme")
+            if parts.scheme == "https" and new_p.scheme != "https":
+                raise HttpError(f"{service} request failed: refused https to http redirect")
+            if (
+                parts.scheme != new_p.scheme
+                or (parts.hostname or "").lower() != (new_p.hostname or "").lower()
+                or port != new_port
+            ):
+                for k in [key for key in list(cur_headers.keys()) if key.lower() == "authorization"]:
+                    del cur_headers[k]
+            if status in (301, 302, 303) and cur_method not in ("GET", "HEAD"):
+                cur_method = "GET"
+                cur_data = None
+                for k in [key for key in list(cur_headers.keys()) if key.lower() == "content-type"]:
+                    del cur_headers[k]
+            cur_url = resolved
+            continue
+
+        break
 
     try:
         parsed = json.loads(raw.decode("utf-8"))
@@ -316,6 +507,61 @@ def read_cache(prefix, key_obj, ttl_seconds):
     return payload.get("value")
 
 
+def _prune_cache_dir(
+    cdir,
+    *,
+    threshold=CACHE_PRUNE_THRESHOLD,
+    max_files=CACHE_MAX_FILES,
+    max_age_seconds=CACHE_MAX_AGE_SECONDS,
+    tmp_max_age_seconds=CACHE_TMP_MAX_AGE_SECONDS,
+):
+    """Bound cache directory growth by pruning expired *.json and stale .tmp-* files."""
+    try:
+        entries = os.listdir(cdir)
+    except OSError:
+        return
+    if len(entries) <= threshold:
+        return
+
+    now = time.time()
+    uid = os.getuid()
+    kept_json = []
+    for name in entries:
+        is_tmp = name.startswith(".tmp-")
+        is_json = name.endswith(".json")
+        if not (is_tmp or is_json):
+            continue
+        full = os.path.join(cdir, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            continue
+        age = now - st.st_mtime
+        if is_tmp:
+            if age > tmp_max_age_seconds:
+                try:
+                    os.unlink(full)
+                except OSError:
+                    pass
+        elif age > max_age_seconds:
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
+        else:
+            kept_json.append((st.st_mtime, full))
+
+    if len(kept_json) > max_files:
+        kept_json.sort()
+        for _, full in kept_json[: len(kept_json) - max_files]:
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
+
+
 def write_cache(prefix, key_obj, value):
     path = _cache_path(prefix, key_obj)
     if not path:
@@ -330,6 +576,7 @@ def write_cache(prefix, key_obj, value):
             fd = -1
             json.dump({"ts": time.time(), "value": value}, f, separators=(",", ":"))
         os.replace(tmp, path)
+        _prune_cache_dir(cdir)
     except Exception:
         if fd >= 0:
             try:
