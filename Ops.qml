@@ -463,7 +463,11 @@ Panel {
     running: root.bar !== null
     repeat: true
     triggeredOnStart: false
-    onTriggered: root.poll(false, false, false)
+    onTriggered: {
+      var skipV = root.opened && root.tabIndex === 1
+      var skipS = root.opened && root.tabIndex === 2
+      root.poll(false, skipV, skipS)
+    }
   }
 
   onBarChanged: if (root.bar !== null) settingsDebounce.restart()

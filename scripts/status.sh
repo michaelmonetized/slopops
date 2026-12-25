@@ -102,8 +102,12 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import time
+import urllib.parse
 
 (
     script_dir,
@@ -179,6 +183,18 @@ SECRET_KEYS = {
     "POSTHOG_KEY",
     "POSTHOG_URL",
 }
+SKIP_OS = {"ios", "android", "tvos"}
+
+VERCEL_HINTS = {
+    401: "Vercel unauthorized (HTTP 401) -- check VERCEL_TOKEN in ~/.config/slopops/secrets.env",
+    403: "Vercel forbidden (HTTP 403) -- check VERCEL_TOKEN scopes or vercelTeamId",
+    404: "Vercel not found (HTTP 404) -- check vercelTeamId / VERCEL_TEAM_ID",
+}
+SENTRY_HINTS = {
+    401: "Sentry unauthorized (HTTP 401) -- check SENTRY_TOKEN in ~/.config/slopops/secrets.env",
+    403: "Sentry forbidden (HTTP 403) -- check SENTRY_TOKEN scopes (project:read, event:read, org:read)",
+    404: "Sentry org not found (HTTP 404) -- check SENTRY_ORG and sentryUrl",
+}
 
 
 def scoped_env(allowed_secret_keys):
@@ -190,79 +206,233 @@ def scoped_env(allowed_secret_keys):
     return env
 
 
-def run_json(cmd, env, timeout_s):
+def _parse_ts(obj):
+    raw = obj.get("createdAt") or obj.get("created") or 0
     try:
-        r = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        return None, "request timed out"
-    except OSError as e:
-        return None, _http.sanitize_error(f"command failed: {e}")
-
-    if r.returncode != 0:
-        err = (r.stderr.strip().splitlines() or [f"exit {r.returncode}"])[-1]
-        return None, _http.sanitize_error(err)
-    try:
-        data = json.loads(r.stdout or "")
-    except ValueError:
-        return None, "invalid JSON output"
-    if not isinstance(data, dict):
-        return None, "unexpected response format"
-    return data, None
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
 
 
 def check_vercel():
-    cmd = ["bash", os.path.join(script_dir, "vercel.sh"), "--no-projects"]
-    if team_id:
-        cmd.extend(["--team-id", team_id])
-    data, err = run_json(cmd, scoped_env({"VERCEL_TOKEN", "VERCEL_TEAM_ID", "VERCEL_API_URL"}), 22)
-    if err:
-        return {"error": f"vercel: {err}"}
-    if data.get("error"):
-        return {"error": str(data["error"]), "retryAfter": data.get("retryAfter")}
-    rows = data.get("rows")
-    if not isinstance(rows, list):
-        return {"error": "vercel: malformed rows"}
-    deploy_errors = sum(1 for row in rows if isinstance(row, dict) and row.get("pinned"))
+    token = os.environ.get("VERCEL_TOKEN", "")
+    api_raw = os.environ.get("VERCEL_API_URL") or "https://api.vercel.com"
+    try:
+        api = _http.validate_base_url(api_raw, label="VERCEL_API_URL")
+    except _http.HttpError as e:
+        return {"error": e.message}
+
+    deadline = time.monotonic() + 18.0
+    seen = set()
+    seen_cursors = set()
+    by_project = {}
+    until = None
+
+    try:
+        for page_idx in range(3):
+            params = {"limit": 100, "target": "production"}
+            if until is not None:
+                params["until"] = until
+            if team_id:
+                params["teamId"] = team_id
+            url = f"{api}/v6/deployments?{urllib.parse.urlencode(params)}"
+            data, _ = _http.fetch_json(
+                url,
+                token=token,
+                timeout=10.0,
+                deadline=deadline,
+                service="Vercel",
+                status_hints=VERCEL_HINTS,
+            )
+            if not isinstance(data, dict) or not isinstance(data.get("deployments"), list):
+                raise _http.HttpError("Vercel deployments returned unexpected response format")
+
+            page = data["deployments"]
+            for d in page:
+                if not isinstance(d, dict):
+                    continue
+                uid = d.get("uid") or d.get("id")
+                dedup_key = ("uid", uid) if uid else (
+                    "fallback",
+                    d.get("projectId") or d.get("name"),
+                    d.get("createdAt") or d.get("created") or 0,
+                    d.get("url") or "",
+                )
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                pid = d.get("projectId") or d.get("name") or "?"
+                by_project.setdefault(pid, []).append(d)
+
+            pagination = data.get("pagination") if isinstance(data.get("pagination"), dict) else {}
+            next_cursor = pagination.get("next")
+            if not page or next_cursor is None:
+                break
+            next_str = str(next_cursor).strip()
+            if not (next_str.isascii() and next_str.isdigit()):
+                break
+            if next_str == until or next_str in seen_cursors:
+                break
+            if page_idx + 1 >= 3:
+                break
+            seen_cursors.add(next_str)
+            until = next_str
+    except _http.HttpError as e:
+        return {"error": e.message, "retryAfter": e.retry_after}
+    except Exception as e:
+        return {"error": _http.sanitize_error(f"Vercel fetch failed: {e}", (token,))}
+
+    deploy_errors = 0
+    for deps in by_project.values():
+        deps.sort(key=_parse_ts, reverse=True)
+        last_ok = next(
+            (
+                _parse_ts(x)
+                for x in deps
+                if str(x.get("state") or x.get("readyState") or "").upper() == "READY"
+            ),
+            None,
+        )
+        if any(
+            str(x.get("state") or x.get("readyState") or "").upper() == "ERROR"
+            and (last_ok is None or _parse_ts(x) > last_ok)
+            for x in deps
+        ):
+            deploy_errors += 1
     return {"deployErrors": deploy_errors}
 
 
+def _sentry_has_next(base, link_header):
+    if not link_header:
+        return False
+    for part in str(link_header).split(","):
+        m = re.match(r'\s*<([^>]+)>(.*)', part)
+        if not m:
+            continue
+        raw_url, params_str = m.group(1).strip(), m.group(2)
+        rel_match = re.search(r';\s*rel="([^"]+)"', params_str)
+        res_match = re.search(r';\s*results="([^"]+)"', params_str)
+        if not rel_match or rel_match.group(1) != "next":
+            continue
+        if not res_match or res_match.group(1).lower() != "true":
+            return False
+        if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw_url):
+            raise _http.HttpError("Sentry pagination Link URL is malformed")
+        try:
+            parts = urllib.parse.urlsplit(raw_url)
+            _ = parts.port
+        except ValueError:
+            raise _http.HttpError("Sentry pagination Link URL is malformed")
+        if parts.username is not None or parts.password is not None:
+            raise _http.HttpError("Sentry pagination Link URL is malformed")
+        if parts.scheme or parts.netloc:
+            if not _http.same_origin(base, raw_url):
+                raise _http.HttpError("Sentry pagination Link origin mismatch")
+        qs = urllib.parse.parse_qs(parts.query, keep_blank_values=False)
+        cursors = qs.get("cursor") or []
+        if not cursors:
+            return False
+        cursor = cursors[0].strip()
+        if not cursor or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in cursor):
+            raise _http.HttpError("Sentry pagination cursor is malformed")
+        return True
+    return False
+
+
 def check_sentry():
-    cmd = ["bash", os.path.join(script_dir, "sentry.sh"), "--max-pages", "1"]
-    if org:
-        cmd.extend(["--org", org])
-    if surl:
-        cmd.extend(["--url", surl])
-    data, err = run_json(cmd, scoped_env({"SENTRY_TOKEN", "SENTRY_ORG", "SENTRY_URL"}), 22)
-    if err:
-        return {"error": f"sentry: {err}"}
-    if data.get("error"):
-        return {"error": str(data["error"]), "retryAfter": data.get("retryAfter")}
-    groups = data.get("groups")
-    if not isinstance(groups, list):
-        return {"error": "sentry: malformed groups"}
-    return {
-        "sentryErrors": int(data.get("total") or 0),
-        "sentryTruncated": bool(data.get("truncated")),
-    }
+    token = os.environ.get("SENTRY_TOKEN", "")
+    base_raw = surl or "https://sentry.io"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", org) or org in (".", ".."):
+        return {"error": "Invalid SENTRY_ORG slug -- must match [A-Za-z0-9._-]+"}
+    try:
+        base = _http.validate_base_url(base_raw, label="SENTRY_URL")
+    except _http.HttpError as e:
+        return {"error": e.message}
+
+    org_enc = urllib.parse.quote(org, safe="")
+    url = (
+        f"{base}/api/0/organizations/{org_enc}/issues/"
+        "?query=is%3Aunresolved&statsPeriod=24h&limit=100&sort=freq"
+    )
+    deadline = time.monotonic() + 18.0
+    try:
+        page, headers = _http.fetch_json(
+            url,
+            token=token,
+            timeout=10.0,
+            deadline=deadline,
+            service="Sentry",
+            status_hints=SENTRY_HINTS,
+        )
+        if not isinstance(page, list):
+            raise _http.HttpError("Sentry returned unexpected response format (expected issue list)")
+        seen_ids = set()
+        total = 0
+        for item in page:
+            if not isinstance(item, dict):
+                continue
+            dedup = item.get("id") or (item.get("permalink") or "", item.get("title") or "")
+            if dedup in seen_ids:
+                continue
+            seen_ids.add(dedup)
+            try:
+                total += int(item.get("count") or 0)
+            except (TypeError, ValueError):
+                pass
+        link_header = ", ".join(headers.get_all("Link") or []) if headers else ""
+        truncated = _sentry_has_next(base, link_header)
+        return {"sentryErrors": total, "sentryTruncated": truncated}
+    except _http.HttpError as e:
+        return {"error": e.message, "retryAfter": e.retry_after}
+    except Exception as e:
+        return {"error": _http.sanitize_error(f"Sentry fetch failed: {e}", (token,))}
 
 
 def check_fleet():
-    cmd = ["python3", "-B", os.path.join(script_dir, "t3envs"), "list", "--json", "--no-t3"]
-    data, err = run_json(cmd, scoped_env(set()), 10)
-    if err or not data or data.get("error"):
+    tailscale = shutil.which("tailscale")
+    if not tailscale:
         return {"offlinePeers": 0, "fleetPeers": 0}
-    envs = data.get("envs")
-    if not isinstance(envs, list):
+    try:
+        r = subprocess.run(
+            [tailscale, "status", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=scoped_env(set()),
+        )
+    except (subprocess.TimeoutExpired, OSError):
         return {"offlinePeers": 0, "fleetPeers": 0}
-    offline = sum(1 for e in envs if isinstance(e, dict) and not e.get("self") and not e.get("online"))
-    return {"offlinePeers": offline, "fleetPeers": len(envs)}
+    if r.returncode != 0:
+        return {"offlinePeers": 0, "fleetPeers": 0}
+    try:
+        data = json.loads(r.stdout or "")
+    except ValueError:
+        return {"offlinePeers": 0, "fleetPeers": 0}
+    if not isinstance(data, dict):
+        return {"offlinePeers": 0, "fleetPeers": 0}
+    backend_state = data.get("BackendState")
+    if backend_state and backend_state != "Running":
+        return {"offlinePeers": 0, "fleetPeers": 0}
+
+    self_node = data.get("Self") or {}
+    self_id = self_node.get("ID")
+    peers_map = data.get("Peer") or {}
+    seen = set()
+    fleet_peers = 0
+    offline = 0
+    for d in [self_node] + list(peers_map.values()):
+        if not isinstance(d, dict) or not d:
+            continue
+        nid = d.get("ID", "")
+        if nid in seen or str(d.get("OS") or "").lower() in SKIP_OS:
+            continue
+        seen.add(nid)
+        fleet_peers += 1
+        is_self = nid == self_id
+        if not is_self and not bool(d.get("Online")):
+            offline += 1
+    return {"offlinePeers": offline, "fleetPeers": fleet_peers}
 
 
 futures = {}
