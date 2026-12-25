@@ -24,6 +24,7 @@ CI_LOCAL="$ROOT/scripts/ci-local.sh"
 PASS_COUNT=0
 TEST_ROOT=""
 CLEANUP_DONE=0
+declare -a GROUP_PIDS=()
 
 safe_rm_dir() {
   local d="$1"
@@ -40,6 +41,11 @@ cleanup() {
   fi
   CLEANUP_DONE=1
   set +e
+  local pid
+  for pid in "${GROUP_PIDS[@]:-}"; do
+    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
   safe_rm_dir "${TEST_ROOT:-}"
   return "$rc"
 }
@@ -321,6 +327,7 @@ make_fixture_case() {
 }
 
 # 1. CLI flags, --check-tag, strict 0|1 validation, and all strict/skip conflict combos
+group_1() {
 make_fixture_case "cli-env" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_STRICT=true" "SLOPOPS_CI_CHECK_TAG=-bad" -- --help
@@ -381,8 +388,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_REQUIRE_GITLEA
 assert_rc 1 "FLEET_CI_REQUIRE_GITLEAKS=1 + FLEET_CI_SKIP_GITLEAKS=1 refused"
 assert_match "Refusing --skip-gitleaks" "conflict msg 7"
 pass "CLI options, --check-tag, strict 0|1 validation, and all 7 strict/skip conflict combos"
+}
 
 # 2. Missing gitleaks fail-closed (including minimal PATH lacking tr/chmod/stat), non-strict skip, override preflight
+group_2() {
 make_fixture_case "no-gitleaks-min" 0 0 0
 MIN_BIN="$FX_DIR/min-bin"
 mkdir -p -- "$MIN_BIN"
@@ -441,8 +450,10 @@ rm -rf -- "$FX_REPO/node_modules"
 assert_rc 1 "tracked node_modules/.gitleaksignore caught via git ls-files"
 assert_match "Unexpected tracked gitleaks override file" "tracked pruned override msg"
 pass "missing gitleaks, minimal PATH, non-strict skip, and override preflight (root/broken/nested/tracked-node_modules)"
+}
 
 # 3. Missing git with .git present fails closed; non-git dir nested in parent git stays non-git
+group_3() {
 make_fixture_case "no-git" 1 0 1
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "missing git with .git fails closed"
@@ -459,8 +470,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$NESTED_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 0 "nested non-git dir inside parent git stays in non-git mode"
 assert_match "non-git file\\(s\\) with gitleaks dir" "non-git scan executed"
 pass "missing-git fail-closed and nested non-git isolation (no parent .git climb)"
+}
 
 # 4. Non-vacuous dynamic env scrubbing (GIT_*, GITLEAKS_*, PYTHON*, runtime SLOPOPS_*, BASH_ENV, ENV, GUI)
+group_4() {
 make_fixture_case "env-scrub" 1 1 1
 cat > "$FX_REPO/tests/test-ci-local.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -538,8 +551,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" \
 rm -f -- "$FX_REPO/untracked_secret.txt"
 assert_rc 1 "dirty repo with clean GIT_DIR decoy and allow-all GITLEAKS_CONFIG still fails"
 pass "non-vacuous dynamic env scrubbing (GIT_*, GITLEAKS_*, PYTHON*, runtime SLOPOPS_*, BASH_ENV, ENV)"
+}
 
 # 5. TMPDIR, HOME/.cache, .git, tests/, and zero-symlink hardening
+group_5() {
 make_fixture_case "path-hardening" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=relative/tmp" --
@@ -612,8 +627,10 @@ rm -f -- "$FX_REPO/preexisting-link"
 assert_rc 1 "pre-existing symlink caught by Stage 2 zero symlinks"
 assert_match "Symlinks are forbidden" "zero symlinks msg"
 pass "TMPDIR, HOME/.cache, .git, and zero-symlink path hardening"
+}
 
 # 6. R2 git gitleaks scans (clean, staged, unstaged allow-bypass, deletion, HEAD~1 under clean HEAD, src/target, unborn scans_run==0)
+group_6() {
 make_fixture_case "gitleaks-git" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
@@ -671,8 +688,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "unborn empty git repo with '*' .gitignore fails closed (scans_run == 0)"
 assert_match "No commits, staged changes, or working-tree files were scanned" "scans_run == 0 msg"
 pass "R2 git gitleaks scans (staged, HEAD~1 under clean HEAD, unstaged allow-bypass, deletion, src/target, scans_run==0)"
+}
 
 # 7. Non-git gitleaks scans (clean, src/target secret, copied==0 fail-closed)
+group_7() {
 make_fixture_case "gitleaks-nongit" 1 1 0
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 0 "clean non-git directory passes"
@@ -705,8 +724,10 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "non-git mode fails closed when 0 files remain to scan"
 assert_match "No files found to scan in non-git directory" "non-git copied==0 msg"
 pass "non-git gitleaks scans (clean, src/target secret, copied==0 fail-closed)"
+}
 
 # 8. Dual-dir_fd O_NOFOLLOW & O_NONBLOCK direct verification (via Stage-7 hook after Stage 2 zero-symlinks passes)
+group_8() {
 EXT_DIR="$TEST_ROOT/external-escape"
 mkdir -p -- "$EXT_DIR"
 printf 'outside secret\n' > "$EXT_DIR/outside.txt"
@@ -789,6 +810,57 @@ rm -f -- "$FX_REPO/pipe.fifo"
 assert_rc 1 "non-git copy_for_scan_batch rejects FIFO via O_NONBLOCK without hanging"
 assert_match "refusing non-regular file" "nongit FIFO msg"
 pass "dual-dir_fd O_NOFOLLOW symlink escape, broken symlink, ancestor dir, and O_NONBLOCK FIFO rejection (git & non-git)"
+}
+
+# Run independent groups 1..8 with modest bounded parallelism (default 3, max 4)
+# so CPU/RAM stay modest while cutting wall time; group 9 runs last as a barrier
+# to verify zero leaked /tmp/so-u.* directories across all groups.
+MAX_JOBS="${CI_TEST_JOBS:-3}"
+if [[ ! "$MAX_JOBS" =~ ^[0-9]+$ ]] || (( MAX_JOBS < 1 )); then
+  MAX_JOBS=3
+elif (( MAX_JOBS > 4 )); then
+  MAX_JOBS=4
+fi
+
+declare -a GROUP_PIDS=()
+declare -a GROUP_IDS=(1 2 3 4 5 6 7 8)
+if (( MAX_JOBS == 1 )); then
+  for gid in "${GROUP_IDS[@]}"; do
+    "group_${gid}"
+  done
+else
+  running=0
+  for gid in "${GROUP_IDS[@]}"; do
+    (
+      set -euo pipefail
+      "group_${gid}"
+    ) > "$TEST_ROOT/group-${gid}.log" 2>&1 &
+    GROUP_PIDS[$gid]=$!
+    running=$((running + 1))
+    if (( running >= MAX_JOBS )); then
+      wait -n || true
+      running=$((running - 1))
+    fi
+  done
+
+  failed_group=0
+  for gid in "${GROUP_IDS[@]}"; do
+    rc=0
+    wait "${GROUP_PIDS[$gid]}" || rc=$?
+    if [[ -f "$TEST_ROOT/group-${gid}.log" ]]; then
+      cat "$TEST_ROOT/group-${gid}.log"
+    fi
+    if (( rc != 0 )); then
+      failed_group=1
+    else
+      PASS_COUNT=$((PASS_COUNT + 1))
+    fi
+  done
+  GROUP_PIDS=()
+  if (( failed_group != 0 )); then
+    fail "one or more parallel CI regression groups failed"
+  fi
+fi
 
 # 9. Same-repo recursion guard (_SLOPOPS_CI_ACTIVE_REPO) and zero leaked /tmp/so-u.* dirs
 make_fixture_case "recursion-guard" 1 1 1

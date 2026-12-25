@@ -2312,13 +2312,30 @@ class TestCiLocalScript(unittest.TestCase):
 
     CI_SCRIPT = os.path.join(SCRIPTS_DIR, "ci-local.sh")
 
-    def make_ci_env(self, td, extra=None, include_gitleaks=True):
+    def make_ci_env(self, td, extra=None, include_gitleaks=True, stub_heavy_tools=False):
         host_gitleaks = shutil.which("gitleaks")
         if not host_gitleaks:
             cand = os.path.expanduser("~/.local/bin/gitleaks")
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
                 host_gitleaks = cand
         env = make_clean_env(td)
+        if stub_heavy_tools:
+            stub_bin = os.path.join(td, "ci-heavy-stubs")
+            os.makedirs(stub_bin, mode=0o700, exist_ok=True)
+            om_stub = os.path.join(stub_bin, "omarchy")
+            if not os.path.exists(om_stub):
+                write_executable(om_stub, "#!/usr/bin/env bash\nexit 0\n")
+            qml_stub = os.path.join(stub_bin, "qmllint-qt6")
+            if not os.path.exists(qml_stub):
+                write_executable(
+                    qml_stub,
+                    "#!/usr/bin/env bash\n"
+                    'case "${1:-}" in\n'
+                    '  --version) echo "qmllint 6.12.0-stub" ;;\n'
+                    '  --help) printf "Usage: qmllint\\n  --ignore-settings\\n  --only-explicit-categories\\n  --syntax <level>\\n  --syntax.duplicate-ids <level>\\n" ;;\n'
+                    "esac\nexit 0\n",
+                )
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
         if include_gitleaks:
             if host_gitleaks:
                 local_bin = os.path.join(env["HOME"], ".local", "bin")
@@ -2410,7 +2427,7 @@ class TestCiLocalScript(unittest.TestCase):
     def test_negative_symlinks_syntax_gitleaks_override_and_recursion_guard(self):
         with tempfile.TemporaryDirectory() as td:
             fixture = self.make_fixture_repo(os.path.join(td, "fixture"))
-            base_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture})
+            base_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture}, stub_heavy_tools=True)
 
             # 1. Recursion guard refuses nested invocation against same canonical repo.
             r_rec = subprocess.run(
@@ -2534,7 +2551,7 @@ class TestCiLocalScript(unittest.TestCase):
     def test_tmpdir_hardening_and_r2_gitleaks_copy_for_scan(self):
         with tempfile.TemporaryDirectory() as td:
             fixture = self.make_fixture_repo(os.path.join(td, "fixture"))
-            base_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture})
+            base_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture}, stub_heavy_tools=True)
 
             real_tmp = os.path.join(td, "real-tmp-outside")
             os.makedirs(os.path.join(real_tmp, "sub"), mode=0o700)
@@ -2587,7 +2604,7 @@ class TestCiLocalScript(unittest.TestCase):
             subprocess.run(["git", "-C", git_repo, "add", "-A"], check=True, env=git_env)
             subprocess.run(["git", "-C", git_repo, "commit", "-q", "-m", "Initial fixture"], check=True, env=git_env)
 
-            git_ci_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": git_repo})
+            git_ci_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": git_repo}, stub_heavy_tools=True)
             r_git_ok = subprocess.run(["bash", self.CI_SCRIPT], env=git_ci_env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r_git_ok.returncode, 0, r_git_ok.stdout + r_git_ok.stderr)
 
