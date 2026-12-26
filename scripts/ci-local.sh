@@ -270,8 +270,10 @@ CLEANUP_DONE=0
 safe_rm_dir() {
   local d="$1"
   if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
-    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
-    rm -rf -- "$d"
+    rm -rf -- "$d" 2>/dev/null || {
+      find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} + 2>/dev/null || true
+      rm -rf -- "$d"
+    }
   fi
 }
 cleanup() {
@@ -606,8 +608,10 @@ run_stage() {
 }
 
 IN_GIT_REPO=0
+GIT_REPO_CHECKED=0
 detect_git_repo() {
   IN_GIT_REPO=0
+  GIT_REPO_CHECKED=1
   if [[ -e "$REPO_DIR/.git" || -L "$REPO_DIR/.git" ]]; then
     [[ ! -L "$REPO_DIR/.git" ]] || die "Refusing symlinked .git in repository root: $REPO_DIR/.git"
     [[ -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ]] || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
@@ -861,7 +865,7 @@ run_gitleaks_dir() {
 }
 
 run_gitleaks_scan() {
-  detect_git_repo
+  (( GIT_REPO_CHECKED == 1 )) || detect_git_repo
   safe_rm_dir "$TMP_WORK/wt-scan"
   mkdir -p -m 700 -- "$TMP_WORK/wt-scan"
 
@@ -926,7 +930,7 @@ else
   warn "Skipping gitleaks secret scan (--skip-gitleaks / SLOPOPS_CI_SKIP_GITLEAKS=1)"
 fi
 
-detect_git_repo
+(( GIT_REPO_CHECKED == 1 )) || detect_git_repo
 
 printf '[ci-local] repo=%s strict=%d gitleaks=%d tmpdir=%s\n' \
   "$REPO_DIR" "$STRICT" "$((1 - SKIP_GITLEAKS))" "$TMPDIR"
@@ -1134,23 +1138,23 @@ if QMLLINT_BIN="$(find_qt6_qmllint)"; then
     local help_text
     help_text="$("$QMLLINT_BIN" --help 2>&1 || true)"
     local -a qml_flags=()
-    if grep -q -- '--ignore-settings' <<<"$help_text"; then
+    if [[ "$help_text" == *"--ignore-settings"* ]]; then
       qml_flags+=(--ignore-settings)
     fi
-    if grep -q -- '--only-explicit-categories' <<<"$help_text" \
-      && grep -Eq -- '--syntax[[:space:]]' <<<"$help_text"; then
+    if [[ "$help_text" == *"--only-explicit-categories"* ]] \
+      && [[ "$help_text" =~ --syntax[[:space:]] ]]; then
       qml_flags+=(--only-explicit-categories --syntax error)
-      if grep -Eq -- '--syntax\.duplicate-ids[[:space:]]' <<<"$help_text"; then
+      if [[ "$help_text" =~ --syntax\.duplicate-ids[[:space:]] ]]; then
         qml_flags+=(--syntax.duplicate-ids error)
       fi
     else
-      if grep -q -- '--max-warnings' <<<"$help_text"; then
+      if [[ "$help_text" == *"--max-warnings"* ]]; then
         qml_flags+=(-W -1)
       fi
       local cat
       for cat in import unqualified missing-property missing-type unresolved-type unused-imports \
         block-scope-var-declaration var-used-before-declaration signal-handler-parameters attached-property-reuse; do
-        if grep -Eq -- "--${cat}[[:space:]]" <<<"$help_text"; then
+        if [[ "$help_text" =~ --${cat}[[:space:]] ]]; then
           qml_flags+=("--${cat}" disable)
         fi
       done
@@ -1167,8 +1171,21 @@ fi
 
 # Stage 7: Python unittest suite (auto-enforcing Node & headless Quickshell when available)
 [[ ! -L tests ]] || die "Refusing symlinked tests directory in $REPO_DIR"
-[[ -d tests ]] && [[ -n "$(find tests -maxdepth 3 -type f -name 'test_*.py' -print -quit)" ]] \
-  || die "No tests/test_*.py suite found in $REPO_DIR"
+[[ -d tests ]] || die "No tests/test_*.py suite found in $REPO_DIR"
+_has_py_tests=0
+for _pf in "${py_files[@]}"; do
+  case "$_pf" in
+    ./tests/test_*.py|./tests/*/test_*.py|./tests/*/*/test_*.py)
+      _has_py_tests=1
+      break
+      ;;
+  esac
+done
+if (( _has_py_tests == 0 )); then
+  [[ -n "$(find tests -maxdepth 3 -type f -name 'test_*.py' -print -quit)" ]] \
+    || die "No tests/test_*.py suite found in $REPO_DIR"
+fi
+unset _has_py_tests _pf
 
 run_req_node="$REQ_NODE"
 if (( run_req_node == 0 )) && command -v node >/dev/null 2>&1; then
@@ -1182,7 +1199,8 @@ fi
 # Keep unittest TMPDIR <=40 bytes so Quickshell's $XDG_RUNTIME_DIR/quickshell/by-pid/<pid>/ipc.sock
 # stays well under Linux's 108-byte sockaddr_un.sun_path limit under fleet-ci/run-ci.sh.
 unittest_tmp="$TMPDIR"
-if (( $(byte_len "$unittest_tmp") > 40 )); then
+_ut_len="$(byte_len "$unittest_tmp")"
+if (( _ut_len > 40 )); then
   sys_tmp_canon="${SYS_TMP_CANON:-}"
   if [[ -z "$sys_tmp_canon" ]]; then
     sys_tmp_canon="$(validate_dir_py tmpdir "/tmp" "/tmp")"
@@ -1231,6 +1249,7 @@ fi
 
 # Stage 9: Post-test fail-closed gitleaks override check + secret scan
 if (( SKIP_GITLEAKS == 0 )); then
+  GIT_REPO_CHECKED=0
   run_stage "gitleaks override check" check_no_gitleaks_overrides
   run_stage "gitleaks secret scan" run_gitleaks_scan
 fi
