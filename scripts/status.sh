@@ -96,7 +96,8 @@ while (( $# > 0 )); do
   esac
 done
 
-exec python3 -B - "$DIR" "$ORG" "$SURL" "$TEAM_ID" "$NO_CACHE" "$SKIP_VERCEL" "$SKIP_SENTRY" \
+slopops_resolve_python
+exec "$SLOPOPS_PYTHON" -B - "$DIR" "$ORG" "$SURL" "$TEAM_ID" "$NO_CACHE" "$SKIP_VERCEL" "$SKIP_SENTRY" \
   "$SLOPOPS_XDG_SECRETS_FILE" "$SLOPOPS_PLUGIN_SECRETS_FILE" <<'PYEOF'
 import concurrent.futures
 import hashlib

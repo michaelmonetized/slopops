@@ -19,7 +19,8 @@ USAGE
 }
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PYTHONDONTWRITEBYTECODE=1
+# shellcheck source=_env.sh
+source "$DIR/_env.sh"
 
 OWNER=""
 
@@ -49,7 +50,8 @@ while (( $# > 0 )); do
   esac
 done
 
-exec python3 -B - "$DIR" "$OWNER" <<'PYEOF'
+slopops_resolve_python
+exec "$SLOPOPS_PYTHON" -B - "$DIR" "$OWNER" <<'PYEOF'
 import hashlib
 import json
 import os

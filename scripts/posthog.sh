@@ -57,7 +57,8 @@ if [[ -z "${POSTHOG_KEY:-}" ]]; then
   exit 0
 fi
 
-exec python3 -B - "$DIR" "$HOST" <<'PYEOF'
+slopops_resolve_python
+exec "$SLOPOPS_PYTHON" -B - "$DIR" "$HOST" <<'PYEOF'
 import concurrent.futures
 import datetime
 import json

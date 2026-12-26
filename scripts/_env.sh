@@ -4,6 +4,24 @@
 
 export PYTHONDONTWRITEBYTECODE=1
 
+# Resolve python3 bypassing slow/XDG-sensitive mise shims when a real interpreter
+# is available on PATH (pure bash builtins, zero subshell forks).
+slopops_resolve_python() {
+  local -a _dirs=()
+  local d first="" fallback=""
+  IFS=':' read -r -a _dirs <<< "${PATH:-}"
+  for d in "${_dirs[@]}"; do
+    [[ -n "$d" && -x "$d/python3" && ! -d "$d/python3" ]] || continue
+    if [[ "$d" == */mise/shims ]]; then
+      [[ -z "$fallback" ]] && fallback="$d/python3"
+      continue
+    fi
+    first="$d/python3"
+    break
+  done
+  SLOPOPS_PYTHON="${first:-${fallback:-python3}}"
+}
+
 _slopops_key_allowed() {
   case "$1" in
     VERCEL_TOKEN|VERCEL_TEAM_ID|VERCEL_API_URL|SENTRY_TOKEN|SENTRY_ORG|SENTRY_URL|POSTHOG_KEY|POSTHOG_URL)

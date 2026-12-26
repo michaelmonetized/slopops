@@ -84,7 +84,8 @@ if [[ -z "${VERCEL_TOKEN:-}" ]]; then
   exit 0
 fi
 
-exec python3 -B - "$DIR" "$TEAM_ID" "$NO_PROJECTS" "$MAX_PAGES" <<'PYEOF'
+slopops_resolve_python
+exec "$SLOPOPS_PYTHON" -B - "$DIR" "$TEAM_ID" "$NO_PROJECTS" "$MAX_PAGES" <<'PYEOF'
 import concurrent.futures
 import json
 import os

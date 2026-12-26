@@ -74,13 +74,30 @@ fail() {
 
 resolve_bin() {
   local name="$1"
-  local found=""
-  if found="$(command -v "$name" 2>/dev/null)"; then
+  local -a _dirs=()
+  local d found="" fallback=""
+  IFS=':' read -r -a _dirs <<< "${PATH:-}"
+  for d in "${_dirs[@]}"; do
+    [[ -n "$d" && -x "$d/$name" && ! -d "$d/$name" ]] || continue
+    case "$d" in
+      */mise/shims|*/.vite-plus/bin)
+        [[ -z "$fallback" ]] && fallback="$d/$name"
+        continue
+        ;;
+    esac
+    found="$d/$name"
+    break
+  done
+  if [[ -n "$found" ]]; then
     readlink -f -- "$found"
     return 0
   fi
   if [[ -n "${HOME:-}" && -x "$HOME/.local/bin/$name" ]]; then
     readlink -f -- "$HOME/.local/bin/$name"
+    return 0
+  fi
+  if [[ -n "$fallback" ]]; then
+    readlink -f -- "$fallback"
     return 0
   fi
   fail "required host binary not found on PATH: $name"

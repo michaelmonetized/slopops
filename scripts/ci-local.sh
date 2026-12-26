@@ -97,16 +97,19 @@ bootstrap_path() {
     home_clean="${home_clean%/}"
   done
   local -a preferred=()
+  local -a fallback=()
   if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" \
     && "$home_clean" != *$'\n'* && "$home_clean" != *$'\r'* \
     && "$home_clean" != *"/../"* && "$home_clean" != *"/.." \
     && ! -L "$home_clean" && -d "$home_clean" ]]; then
     preferred=(
       "$home_clean/.local/bin"
-      "$home_clean/.vite-plus/bin"
+    )
+    fallback=(
       "$home_clean/.bun/bin"
       "$home_clean/.cargo/bin"
       "$home_clean/.local/share/pnpm"
+      "$home_clean/.vite-plus/bin"
       "$home_clean/.local/share/mise/shims"
     )
   fi
@@ -121,14 +124,39 @@ bootstrap_path() {
     done
   fi
   local -a old_entries=()
+  local -a deferred_shims=()
   IFS=':' read -r -a old_entries <<< "${PATH:-}"
   for entry in "${old_entries[@]}"; do
     [[ -n "$entry" ]] || continue
+    case "$entry" in
+      */mise/shims|*/.vite-plus/bin)
+        deferred_shims+=("$entry")
+        continue
+        ;;
+    esac
     case ":${new_path}:" in
       *":$entry:"*) ;;
       *) new_path="${new_path:+$new_path:}$entry" ;;
     esac
   done
+  if (( ${#fallback[@]} > 0 )); then
+    for entry in "${fallback[@]}"; do
+      if [[ -d "$entry" ]]; then
+        case ":${new_path}:" in
+          *":$entry:"*) ;;
+          *) new_path="${new_path:+$new_path:}$entry" ;;
+        esac
+      fi
+    done
+  fi
+  if (( ${#deferred_shims[@]} > 0 )); then
+    for entry in "${deferred_shims[@]}"; do
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    done
+  fi
   export PATH="$new_path"
 }
 

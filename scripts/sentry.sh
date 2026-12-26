@@ -98,7 +98,8 @@ elif [[ -z "$ORG" ]]; then
   exit 0
 fi
 
-exec python3 -B - "$DIR" "$ORG" "$BASE" "$MAX_PAGES" <<'PYEOF'
+slopops_resolve_python
+exec "$SLOPOPS_PYTHON" -B - "$DIR" "$ORG" "$BASE" "$MAX_PAGES" <<'PYEOF'
 import collections
 import json
 import os

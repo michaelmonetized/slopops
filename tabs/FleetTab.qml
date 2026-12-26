@@ -169,7 +169,7 @@ Item {
       visible: t.err !== ""
       textFormat: Text.PlainText
       text: t.err
-      color: Commons.Color.warning
+      color: "#f9e2af"
       font.family: Style.font.family
       font.pixelSize: 17
       wrapMode: Text.Wrap
@@ -260,7 +260,7 @@ Item {
                 Layout.alignment: Qt.AlignVCenter
                 textFormat: Text.PlainText
                 text: t.t3Summary(peerRow.modelData)
-                color: peerRow.modelData.t3 === "ok" && peerRow.modelData.active > 0 ? Commons.Color.warning : t.secondaryText
+                color: peerRow.modelData.t3 === "ok" && peerRow.modelData.active > 0 ? "#f9e2af" : t.secondaryText
                 font.family: Style.font.family
                 font.pixelSize: 14
                 elide: Text.ElideRight

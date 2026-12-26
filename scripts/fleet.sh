@@ -17,7 +17,8 @@ USAGE
 }
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PYTHONDONTWRITEBYTECODE=1
+# shellcheck source=_env.sh
+source "$DIR/_env.sh"
 
 PORTS="22,5900"
 T3="3773"
@@ -66,4 +67,5 @@ fi
 
 extra=()
 (( 10#$T3 == 0 )) && extra=(--no-t3)
-exec python3 -B "$DIR/t3envs" list --json --ports "$PORTS" ${extra[@]+"${extra[@]}"}
+slopops_resolve_python
+exec "$SLOPOPS_PYTHON" -B "$DIR/t3envs" list --json --ports "$PORTS" ${extra[@]+"${extra[@]}"}

@@ -47,6 +47,26 @@ PROVIDER_ENV_KEYS = (
 )
 
 
+def _defer_shim_path(path_str):
+    """Move slow/XDG-sensitive shim directories (mise/shims, .vite-plus/bin) to the tail of PATH."""
+    normal = []
+    deferred = []
+    for entry in str(path_str or "").split(os.pathsep):
+        if not entry:
+            continue
+        norm = entry.rstrip(os.sep)
+        if norm.endswith(("/mise/shims", "/.vite-plus/bin")):
+            deferred.append(entry)
+        else:
+            normal.append(entry)
+    return os.pathsep.join(normal + deferred)
+
+
+def resolve_real_bin(name):
+    """Find a real executable on PATH, bypassing mise/vite-plus shims when a direct binary exists."""
+    return shutil.which(name, path=_defer_shim_path(os.environ.get("PATH", "")))
+
+
 def make_clean_env(tmp_dir, extra=None):
     """Build an isolated env that never reads host credentials or writes outside tmp_dir."""
     env = {k: v for k, v in os.environ.items() if k not in PROVIDER_ENV_KEYS}
@@ -75,6 +95,8 @@ def make_clean_env(tmp_dir, extra=None):
                 env.pop(k, None)
             else:
                 env[k] = v
+    if "PATH" in env:
+        env["PATH"] = _defer_shim_path(env["PATH"])
     return env
 
 
@@ -642,7 +664,7 @@ class TestIssuesAndPromote(unittest.TestCase):
             bin_empty = os.path.join(td, "empty-bin")
             os.makedirs(bin_empty)
             for tool in ("bash", "python3", "dirname", "pwd"):
-                src = shutil.which(tool)
+                src = resolve_real_bin(tool)
                 if src:
                     os.symlink(src, os.path.join(bin_empty, tool))
             env_no_gh = make_clean_env(td, {"PATH": bin_empty})
@@ -825,7 +847,7 @@ with open({notify_log!r}, "a") as f:
             ns_log = os.path.join(td, "ns.log")
             os.makedirs(ns_bin)
             for tool in ("bash", "python3", "dirname", "pwd"):
-                src = shutil.which(tool)
+                src = resolve_real_bin(tool)
                 if src:
                     os.symlink(src, os.path.join(ns_bin, tool))
             shutil.copy(os.path.join(stub_bin, "gh"), os.path.join(ns_bin, "gh"))
@@ -1117,7 +1139,7 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                 self.assertIn("devbox (local)", r_tbl.stdout)
 
                 # Test PROBE_JS directly if node is installed (or require when SLOPOPS_REQUIRE_NODE=1).
-                node_bin = shutil.which("node")
+                node_bin = resolve_real_bin("node")
                 if not node_bin and os.environ.get("SLOPOPS_REQUIRE_NODE") == "1":
                     self.fail("node is required when SLOPOPS_REQUIRE_NODE=1")
                 if node_bin:
@@ -1919,7 +1941,7 @@ class TestParityAndQmlSafety(unittest.TestCase):
             self.assertIn(f"`{var}`", readme)
 
     def test_lib_js_helpers(self):
-        node_bin = shutil.which("node")
+        node_bin = resolve_real_bin("node")
         if not node_bin:
             if os.environ.get("SLOPOPS_REQUIRE_NODE") == "1":
                 self.fail("node is required when SLOPOPS_REQUIRE_NODE=1")
@@ -2616,7 +2638,7 @@ class TestCiLocalScript(unittest.TestCase):
             no_gl_bin = os.path.join(td, "no-gitleaks-bin")
             os.makedirs(no_gl_bin)
             for tool in ("bash", "python3", "find", "mktemp", "mkdir", "rm", "grep", "dirname", "pwd", "env"):
-                src = shutil.which(tool)
+                src = resolve_real_bin(tool)
                 if src:
                     os.symlink(src, os.path.join(no_gl_bin, tool))
             no_gl_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": fixture, "PATH": no_gl_bin}, include_gitleaks=False)

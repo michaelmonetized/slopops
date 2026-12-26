@@ -26,9 +26,11 @@ if (( $# != 6 )); then
 fi
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export PYTHONDONTWRITEBYTECODE=1
+# shellcheck source=_env.sh
+source "$DIR/_env.sh"
 
-exec python3 -B - "$DIR" "$1" "$2" "$3" "$4" "$5" "$6" <<'PYEOF'
+slopops_resolve_python
+exec "$SLOPOPS_PYTHON" -B - "$DIR" "$1" "$2" "$3" "$4" "$5" "$6" <<'PYEOF'
 import fcntl
 import hashlib
 import json
