@@ -1228,9 +1228,70 @@ run_unittests() {
     PYTHONDONTWRITEBYTECODE=1 \
     SLOPOPS_REQUIRE_NODE="$run_req_node" \
     SLOPOPS_REQUIRE_QUICKSHELL="$run_req_quickshell" \
-    python3 -B -m unittest discover -s tests -v
+    python3 -B - <<'PY'
+import concurrent.futures
+import os
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, os.path.abspath("tests"))
+loader = unittest.TestLoader()
+suite = loader.discover("tests")
+
+classes = []
+seen = set()
+
+def walk(s):
+    for item in s:
+        if isinstance(item, unittest.TestSuite):
+            walk(item)
+        else:
+            cls = item.__class__
+            qual = f"{cls.__module__}.{cls.__qualname__}"
+            if qual not in seen:
+                seen.add(qual)
+                classes.append(qual)
+
+walk(suite)
+
+if len(classes) <= 1 or any(c.startswith("unittest.") for c in classes):
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    raise SystemExit(0 if result.wasSuccessful() else 1)
+
+max_workers = max(1, min(os.cpu_count() or 2, 4, len(classes)))
+env = dict(os.environ)
+env["PYTHONPATH"] = os.path.abspath("tests") + (
+    os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+)
+
+def run_cls(qual):
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "unittest", "-v", qual],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return qual, proc.returncode, proc.stdout, proc.stderr
+
+failed = 0
+with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+    for qual, rc, out, err in pool.map(run_cls, classes):
+        if out:
+            sys.stdout.write(out)
+        if err:
+            sys.stderr.write(err)
+        if rc != 0:
+            failed += 1
+
+raise SystemExit(1 if failed else 0)
+PY
 }
 run_stage "python3 unittest suite" run_unittests
+if [[ -n "${UNITTEST_TMPDIR:-}" ]]; then
+  safe_rm_dir "$UNITTEST_TMPDIR"
+  UNITTEST_TMPDIR=""
+fi
 
 # Stage 8: Offline R2 CI regression suite (when present; skipped only when --skip-gitleaks & gitleaks absent)
 if [[ -e tests/test-ci-local.sh || -L tests/test-ci-local.sh ]]; then
