@@ -1461,6 +1461,59 @@ sys.exit(255)
                     attempts_logged = f.read().splitlines()
                 self.assertEqual(attempts_logged, ["peerhost"], f"expected single SSH attempt, got {attempts_logged}")
 
+                # Launch commands prefer direct system interpreters before mise/vp shims.
+                self.assertLess(t3m.PY_LAUNCH.index("/usr/bin/python3"), t3m.PY_LAUNCH.index(" python3"))
+                self.assertLess(t3m.JS_LAUNCH.index("/usr/bin/node"), t3m.JS_LAUNCH.index(" node"))
+
+                # Timeout during batched allProjects:true must NOT fall back to N per-project calls.
+                timeout_calls = []
+
+                def slow_batch_handler(req):
+                    body = json.loads(req["body"] or "{}")
+                    method = body.get("method")
+                    rid = body.get("id")
+                    if method == "initialize":
+                        return 200, {"mcp-session-id": "sess-slow"}, {"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}
+                    if method == "notifications/initialized":
+                        return 202, {}, b""
+                    params = body.get("params") or {}
+                    name = params.get("name")
+                    if name == "t3_environment_read":
+                        res = {"label": "slowbox", "serverVersion": "1.0", "environmentId": "es", "platform": "linux"}
+                    elif name == "t3_project_list":
+                        res = {
+                            "projects": [{"id": f"p{i}", "title": f"proj-{i}", "workspaceRoot": f"/tmp/p{i}"} for i in range(6)],
+                            "nextCursor": None,
+                        }
+                    else:
+                        timeout_calls.append(params.get("arguments") or {})
+                        time.sleep(0.8)
+                        res = {"threads": [], "nextCursor": None}
+                    return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": res}}
+
+                with MockHttpServer(slow_batch_handler) as slow_srv:
+                    t3_slow = os.path.join(td, "t3home-slow")
+                    os.makedirs(os.path.join(t3_slow, "userdata"), exist_ok=True)
+                    with open(os.path.join(t3_slow, "userdata", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": slow_srv.url}, f)
+                    with open(tok_file, "w", encoding="utf-8") as f:
+                        f.write("minted-valid-token\n")
+                    os.chmod(tok_file, 0o600)
+                    env_slow = dict(env, T3CODE_HOME=t3_slow)
+                    # Tighten per-call timeout in a copy of PROBE/PROBE_JS so test completes in <1s.
+                    short_py = t3m.PROBE.replace("remaining(8.0)", "0.2")
+                    short_js = t3m.PROBE_JS.replace("remaining(8000)", "200")
+                    for runner_cmd, probe_src in (
+                        ([sys.executable, "-B", "-", "0"], short_py),
+                        *(([node_bin, "-", "0"], short_js) for _ in ([1] if node_bin else [])),
+                    ):
+                        timeout_calls.clear()
+                        rs_to = subprocess.run(runner_cmd, input=probe_src, env=env_slow, capture_output=True, text=True, timeout=10)
+                        self.assertEqual(rs_to.returncode, 0, rs_to.stderr)
+                        ds_to = json.loads(rs_to.stdout.strip().splitlines()[-1])
+                        self.assertEqual(ds_to["t3"], "ok", ds_to)
+                        self.assertEqual(len(timeout_calls), 1, f"expected 1 timed-out batched call without N-project storm, got {timeout_calls}")
+
 
 class TestInstallUninstall(unittest.TestCase):
     def test_install_uninstall_idempotent_safety_and_spaces(self):

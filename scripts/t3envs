@@ -304,6 +304,7 @@ def probe(token):
                 counts, t_cursor, t_seen, complete = {}, None, set(), True
                 for _ in range(MAX_PAGES):
                     if remaining(1.0) <= 0:
+                        active_by_proj = counts
                         complete = False
                         break
                     ta = {"allProjects": True, "statuses": ACTIVE, "settled": False, "limit": 100}
@@ -330,6 +331,9 @@ def probe(token):
                     active_by_proj = counts
             except Unauthorized:
                 raise
+            except (TimeoutError, socket.timeout):
+                # Never fall back to N per-project calls after a timeout on an overloaded server.
+                active_by_proj = counts
             except Exception:
                 active_by_proj = None
         active, rows = 0, []
@@ -502,11 +506,11 @@ async function probe(token) {
   }
   let activeByProj = null;
   if (projects.length > 0) {
+    const counts = Object.create(null);
     try {
-      const counts = Object.create(null);
       let tCursor = null; const tSeen = new Set(); let complete = true;
       for (let i = 0; i < MAX_PAGES; i++) {
-        if (remaining(1000) <= 0) { complete = false; break; }
+        if (remaining(1000) <= 0) { activeByProj = counts; complete = false; break; }
         const ta = { allProjects: true, statuses: ACTIVE, settled: false, limit: 100 };
         if (tCursor !== null && tCursor !== undefined) ta.cursor = tCursor;
         const tpage = await call("t3_thread_list", ta);
@@ -522,7 +526,11 @@ async function probe(token) {
       if (complete) activeByProj = counts;
     } catch (e) {
       if (e instanceof Unauthorized) throw e;
-      activeByProj = null;
+      if (e && (e.name === "TimeoutError" || e.name === "AbortError" || String(e.message || "").includes("deadline"))) {
+        activeByProj = counts;
+      } else {
+        activeByProj = null;
+      }
     }
   }
   let active = 0; const rows = [];
@@ -575,16 +583,29 @@ async function probe(token) {
 '''.replace("__ACTIVE__", json.dumps(ACTIVE))
 
 # Pick an interpreter on the target. Exit 97 = no usable python3 (try node), 98 = neither.
-PY_LAUNCH = 'python3 -c 1 >/dev/null 2>&1 || exit 97; exec python3 -B - %s'
-JS_LAUNCH = ('for n in node /opt/homebrew/bin/node /usr/local/bin/node; do '
-             'if command -v "$n" >/dev/null 2>&1; then exec "$n" - %s; fi; done; exit 98')
+# Prefer direct system binaries ahead of mise/vite-plus shims; skip the extra `-c 1` probe
+# spawn on non-Darwin hosts where /usr/bin/python3 is never the macOS Xcode stub.
+PY_LAUNCH = (
+    'os=$(uname -s 2>/dev/null); '
+    'for p in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do '
+    'if [ -x "$p" ] || command -v "$p" >/dev/null 2>&1; then '
+    'if [ "$os" != "Darwin" ] || "$p" -B -c 1 >/dev/null 2>&1; then '
+    'exec "$p" -B - %s; fi; fi; done; exit 97'
+)
+JS_LAUNCH = (
+    'for n in /usr/bin/node /opt/homebrew/bin/node /usr/local/bin/node node; do '
+    'if [ -x "$n" ] || command -v "$n" >/dev/null 2>&1; then exec "$n" - %s; fi; done; exit 98'
+)
 
 
 def local_python():
     exe = sys.executable or ""
     if os.path.basename(exe).startswith("python"):
         return exe
-    return shutil.which("python3") or "/usr/bin/python3"
+    cand = shutil.which("python3")
+    if cand and "/mise/shims/" in cand and os.access("/usr/bin/python3", os.X_OK):
+        return "/usr/bin/python3"
+    return cand or "/usr/bin/python3"
 
 
 def valid_ip(value):
