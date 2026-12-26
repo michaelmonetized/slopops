@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stdlib-only test suite for slopops scripts, installer, config parity, and QML."""
 
+import concurrent.futures
 import datetime
 import functools
 import http.server
@@ -48,14 +49,14 @@ PROVIDER_ENV_KEYS = (
 
 
 def _defer_shim_path(path_str):
-    """Move slow/XDG-sensitive shim directories (mise/shims, .vite-plus/bin) to the tail of PATH."""
+    """Move slow/XDG-sensitive shim directories (mise/shims, .vite-plus/*) to the tail of PATH."""
     normal = []
     deferred = []
     for entry in str(path_str or "").split(os.pathsep):
         if not entry:
             continue
         norm = entry.rstrip(os.sep)
-        if norm.endswith(("/mise/shims", "/.vite-plus/bin")):
+        if norm.endswith("/mise/shims") or "/.vite-plus/" in (norm + "/"):
             deferred.append(entry)
         else:
             normal.append(entry)
@@ -1238,6 +1239,7 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                     return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": res}}
 
                 with MockHttpServer(compat_mcp_handler) as compat_srv:
+                    compat_jobs = []
                     for rel_sub in ("", "dev"):
                         rt_home = os.path.join(td, f"t3home-compat-{rel_sub or 'root'}")
                         rt_dir = os.path.join(rt_home, rel_sub) if rel_sub else rt_home
@@ -1245,35 +1247,9 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                         with open(os.path.join(rt_dir, "server-runtime.json"), "w", encoding="utf-8") as f:
                             json.dump({"origin": compat_srv.url + "///"}, f)
                         env_compat = dict(env, T3CODE_HOME=rt_home)
-                        r_py_c = subprocess.run(
-                            [sys.executable, "-B", "-", "0"],
-                            input=t3m.PROBE,
-                            env=env_compat,
-                            capture_output=True,
-                            text=True,
-                            timeout=15,
-                        )
-                        self.assertEqual(r_py_c.returncode, 0, r_py_c.stderr)
-                        py_c = json.loads(r_py_c.stdout.strip().splitlines()[-1])
-                        self.assertEqual(py_c["t3"], "ok", py_c)
-                        self.assertEqual(py_c["origin"], compat_srv.url)
-                        self.assertEqual(py_c["active"], 2)
-                        self.assertEqual(py_c["projectCount"], 2)
+                        compat_jobs.append(("ok_full", [sys.executable, "-B", "-", "0"], t3m.PROBE, env_compat))
                         if node_bin:
-                            r_js_c = subprocess.run(
-                                [node_bin, "-", "0"],
-                                input=t3m.PROBE_JS,
-                                env=env_compat,
-                                capture_output=True,
-                                text=True,
-                                timeout=15,
-                            )
-                            self.assertEqual(r_js_c.returncode, 0, r_js_c.stderr)
-                            js_c = json.loads(r_js_c.stdout.strip().splitlines()[-1])
-                            self.assertEqual(js_c["t3"], "ok", js_c)
-                            self.assertEqual(js_c["origin"], compat_srv.url)
-                            self.assertEqual(js_c["active"], 2)
-                            self.assertEqual(js_c["projectCount"], 2)
+                            compat_jobs.append(("ok_full", [node_bin, "-", "0"], t3m.PROBE_JS, env_compat))
 
                     # Precedence: userdata/server-runtime.json beats root server-runtime.json.
                     rt_prec = os.path.join(td, "t3home-prec")
@@ -1283,11 +1259,7 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                     with open(os.path.join(rt_prec, "server-runtime.json"), "w", encoding="utf-8") as f:
                         json.dump({"origin": "https://evil.example:3773"}, f)
                     for runner_cmd, probe_src in (([sys.executable, "-B", "-", "0"], t3m.PROBE), *(([node_bin, "-", "0"], t3m.PROBE_JS) for _ in ([1] if node_bin else []))):
-                        rp = subprocess.run(runner_cmd, input=probe_src, env=dict(env, T3CODE_HOME=rt_prec), capture_output=True, text=True, timeout=15)
-                        self.assertEqual(rp.returncode, 0, rp.stderr)
-                        dp = json.loads(rp.stdout.strip().splitlines()[-1])
-                        self.assertEqual(dp["t3"], "ok", dp)
-                        self.assertEqual(dp["origin"], compat_srv.url)
+                        compat_jobs.append(("ok_origin", runner_cmd, probe_src, dict(env, T3CODE_HOME=rt_prec)))
 
                     # Non-string origin in userdata/server-runtime.json falls through to valid dev/server-runtime.json.
                     rt_fall = os.path.join(td, "t3home-fallthrough")
@@ -1298,11 +1270,7 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                     with open(os.path.join(rt_fall, "dev", "server-runtime.json"), "w", encoding="utf-8") as f:
                         json.dump({"origin": compat_srv.url + "//"}, f)
                     for runner_cmd, probe_src in (([sys.executable, "-B", "-", "0"], t3m.PROBE), *(([node_bin, "-", "0"], t3m.PROBE_JS) for _ in ([1] if node_bin else []))):
-                        rf = subprocess.run(runner_cmd, input=probe_src, env=dict(env, T3CODE_HOME=rt_fall), capture_output=True, text=True, timeout=15)
-                        self.assertEqual(rf.returncode, 0, rf.stderr)
-                        df = json.loads(rf.stdout.strip().splitlines()[-1])
-                        self.assertEqual(df["t3"], "ok", df)
-                        self.assertEqual(df["origin"], compat_srv.url)
+                        compat_jobs.append(("ok_origin", runner_cmd, probe_src, dict(env, T3CODE_HOME=rt_fall)))
 
                     # Non-loopback origin on fallback dev/server-runtime.json is still refused in both probes.
                     rt_bad_dev = os.path.join(td, "t3home-baddev")
@@ -1310,11 +1278,28 @@ print(json.dumps({{"t3": "ok", "self": True, "name": "spoofed", "sshTarget": "ev
                     with open(os.path.join(rt_bad_dev, "dev", "server-runtime.json"), "w", encoding="utf-8") as f:
                         json.dump({"origin": "https://evil.example:3773"}, f)
                     for runner_cmd, probe_src in (([sys.executable, "-B", "-", "0"], t3m.PROBE), *(([node_bin, "-", "0"], t3m.PROBE_JS) for _ in ([1] if node_bin else []))):
-                        rb = subprocess.run(runner_cmd, input=probe_src, env=dict(env, T3CODE_HOME=rt_bad_dev), capture_output=True, text=True, timeout=15)
-                        self.assertEqual(rb.returncode, 0, rb.stderr)
-                        db = json.loads(rb.stdout.strip().splitlines()[-1])
-                        self.assertEqual(db["t3"], "down", db)
-                        self.assertIn("non-loopback", db["error"])
+                        compat_jobs.append(("bad_nonloop", runner_cmd, probe_src, dict(env, T3CODE_HOME=rt_bad_dev)))
+
+                    def _run_compat(job):
+                        kind, runner_cmd, probe_src, jenv = job
+                        r_p = subprocess.run(runner_cmd, input=probe_src, env=jenv, capture_output=True, text=True, timeout=15)
+                        return kind, r_p
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                        for kind, r_p in pool.map(_run_compat, compat_jobs):
+                            self.assertEqual(r_p.returncode, 0, r_p.stderr)
+                            dp = json.loads(r_p.stdout.strip().splitlines()[-1])
+                            if kind == "ok_full":
+                                self.assertEqual(dp["t3"], "ok", dp)
+                                self.assertEqual(dp["origin"], compat_srv.url)
+                                self.assertEqual(dp["active"], 2)
+                                self.assertEqual(dp["projectCount"], 2)
+                            elif kind == "ok_origin":
+                                self.assertEqual(dp["t3"], "ok", dp)
+                                self.assertEqual(dp["origin"], compat_srv.url)
+                            else:
+                                self.assertEqual(dp["t3"], "down", dp)
+                                self.assertIn("non-loopback", dp["error"])
 
                 # fleet.sh --t3-port 0 skips T3 probe (`t3 == "na"`).
                 d_not3 = json.loads(subprocess.run(["bash", f"{SCRIPTS_DIR}/fleet.sh", "--t3-port", "0"], env=env, capture_output=True, text=True).stdout)
@@ -1365,14 +1350,19 @@ print(json.dumps({
 }))
 """,
                 )
-                for mode, expected_t3 in (("97", "ok"), ("98", "down"), ("255", "ok"), ("badjson", "down")):
-                    d_m = json.loads(subprocess.run(
-                        ["python3", "-B", f"{SCRIPTS_DIR}/t3envs", "list", "--json"],
+                def _run_ssh_mode(pair):
+                    mode, expected_t3 = pair
+                    out = subprocess.run(
+                        [sys.executable, "-B", f"{SCRIPTS_DIR}/t3envs", "list", "--json"],
                         env=dict(env, STUB_SSH_MODE=mode),
                         capture_output=True, text=True,
-                    ).stdout)
-                    peer_m = {e["ip"]: e for e in d_m["envs"]}["100.64.0.9"]
-                    self.assertEqual(peer_m["t3"], expected_t3, f"mode={mode}: {peer_m}")
+                    ).stdout
+                    return mode, expected_t3, json.loads(out)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    for mode, expected_t3, d_m in pool.map(_run_ssh_mode, (("97", "ok"), ("98", "down"), ("255", "ok"), ("badjson", "down"))):
+                        peer_m = {e["ip"]: e for e in d_m["envs"]}["100.64.0.9"]
+                        self.assertEqual(peer_m["t3"], expected_t3, f"mode={mode}: {peer_m}")
 
                 # BackendState != Running -> error + print_table exits 1.
                 r_stop = subprocess.run(["python3", "-B", f"{SCRIPTS_DIR}/t3envs", "list"], env=dict(env, STUB_TS_STATE="Stopped"), capture_output=True, text=True)
@@ -1488,10 +1478,16 @@ class TestInstallUninstall(unittest.TestCase):
             self.assertEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--section", "bogus"], env=env, capture_output=True).returncode, 2)
 
             # Destructive path refusals (including `.`, `..`, and `//`)
-            for bad in ("/", "/.", env["HOME"], f"{env['HOME']}/.", f"{env['HOME']}//.config", "relative/path", f"{td}/../escape"):
+            bad_paths = ("/", "/.", env["HOME"], f"{env['HOME']}/.", f"{env['HOME']}//.config", "relative/path", f"{td}/../escape")
+            def _check_bad_path(bad):
                 bad_env = dict(env, SLOPOPS_PLUGIN_DIR=bad)
-                self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=bad_env, capture_output=True).returncode, 0)
-                self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh", "--force"], env=bad_env, capture_output=True).returncode, 0)
+                rc_i = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=bad_env, capture_output=True).returncode
+                rc_u = subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh", "--force"], env=bad_env, capture_output=True).returncode
+                return bad, rc_i, rc_u
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for bad, rc_i, rc_u in pool.map(_check_bad_path, bad_paths):
+                    self.assertNotEqual(rc_i, 0, f"install should refuse {bad}")
+                    self.assertNotEqual(rc_u, 0, f"uninstall should refuse {bad}")
 
             # 1. Fresh install
             # Assert repo-only directories/files exist before asserting install.sh excludes them (non-vacuous).
@@ -1530,6 +1526,17 @@ class TestInstallUninstall(unittest.TestCase):
             # Mirror omarchy-plugin-validate against the installed target (runs everywhere, including CI).
             validate_plugin_dir(self, target)
 
+            # Validate installed target with real omarchy plugin validate if present.
+            if shutil.which("omarchy"):
+                rv = subprocess.run(["omarchy", "plugin", "validate", target], capture_output=True, text=True)
+                self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+
+            # Real omarchy validation already passed on fresh install; stub omarchy for
+            # subsequent filesystem/secrets/legacy sub-cases to avoid 10x redundant ~500ms spawns.
+            stub_om_ok = os.path.join(td, "stub-om-ok")
+            write_executable(os.path.join(stub_om_ok, "omarchy"), "#!/usr/bin/env bash\nexit 0\n")
+            env_fast = dict(env, PATH=f"{stub_om_ok}:{env['PATH']}")
+
             # Non-vacuous __pycache__ / *.env / t3-mcp-token exclusion & source-symlink refusal on a temp repo copy.
             repo_copy = os.path.join(td, "repo-copy")
             shutil.copytree(REPO_ROOT, repo_copy, ignore=shutil.ignore_patterns(".git", "__pycache__", "dist"))
@@ -1543,7 +1550,7 @@ class TestInstallUninstall(unittest.TestCase):
             copy_target = os.path.join(td, "copy-target")
             r_pyc = subprocess.run(
                 ["bash", os.path.join(repo_copy, "install.sh"), "--no-enable"],
-                env=dict(env, SLOPOPS_PLUGIN_DIR=copy_target),
+                env=dict(env_fast, SLOPOPS_PLUGIN_DIR=copy_target),
                 capture_output=True, text=True,
             )
             self.assertEqual(r_pyc.returncode, 0, r_pyc.stdout + r_pyc.stderr)
@@ -1554,18 +1561,13 @@ class TestInstallUninstall(unittest.TestCase):
             os.symlink("/etc/hosts", os.path.join(repo_copy, "scripts", "evil.sh"))
             r_symlink_src = subprocess.run(
                 ["bash", os.path.join(repo_copy, "install.sh"), "--no-enable"],
-                env=dict(env, SLOPOPS_PLUGIN_DIR=copy_target),
+                env=dict(env_fast, SLOPOPS_PLUGIN_DIR=copy_target),
                 capture_output=True, text=True,
             )
             self.assertNotEqual(r_symlink_src.returncode, 0)
 
-            # Validate installed target with real omarchy plugin validate if present.
-            if shutil.which("omarchy"):
-                rv = subprocess.run(["omarchy", "plugin", "validate", target], capture_output=True, text=True)
-                self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
-
             # Installed script executes cleanly from path with spaces.
-            rs = subprocess.run(["bash", os.path.join(target, "scripts", "status.sh"), "--help"], env=env, capture_output=True, text=True)
+            rs = subprocess.run(["bash", os.path.join(target, "scripts", "status.sh"), "--help"], env=env_fast, capture_output=True, text=True)
             self.assertEqual(rs.returncode, 0)
 
             # XDG secrets scaffolded with 0700 dir / 0600 file.
@@ -1577,7 +1579,7 @@ class TestInstallUninstall(unittest.TestCase):
                 f.write("\nVERCEL_TOKEN=keep-me\n")
 
             # 2. Idempotent re-install preserves XDG secrets and legacy plugin secrets.
-            r2 = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env, capture_output=True, text=True)
+            r2 = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env_fast, capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             with open(xdg_sec, "r", encoding="utf-8") as f:
                 self.assertIn("VERCEL_TOKEN=keep-me", f.read())
@@ -1629,7 +1631,7 @@ class TestInstallUninstall(unittest.TestCase):
                 0,
             )
             # Same-dir guard on install.sh skips copy cleanly.
-            r_same = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=dict(env, SLOPOPS_PLUGIN_DIR=REPO_ROOT), capture_output=True, text=True)
+            r_same = subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=dict(env_fast, SLOPOPS_PLUGIN_DIR=REPO_ROOT), capture_output=True, text=True)
             self.assertEqual(r_same.returncode, 0, r_same.stdout + r_same.stderr)
             self.assertIn("skipping file copy", r_same.stdout)
 
@@ -1637,21 +1639,21 @@ class TestInstallUninstall(unittest.TestCase):
             os.makedirs(target, exist_ok=True)
             with open(os.path.join(target, "other.txt"), "w", encoding="utf-8") as f:
                 f.write("not slopops\n")
-            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env, capture_output=True).returncode, 0)
-            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh"], env=env, capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env_fast, capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh"], env=env_fast, capture_output=True).returncode, 0)
             shutil.rmtree(target)
 
             # Foreign .git directory refused without --force.
             os.makedirs(os.path.join(target, ".git"), exist_ok=True)
             with open(os.path.join(target, "Ops.qml"), "w", encoding="utf-8") as f:
                 f.write("// git checkout\n")
-            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env, capture_output=True).returncode, 0)
-            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh"], env=env, capture_output=True).returncode, 0)
-            self.assertEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh", "--force"], env=env, capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env_fast, capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh"], env=env_fast, capture_output=True).returncode, 0)
+            self.assertEqual(subprocess.run(["bash", f"{REPO_ROOT}/uninstall.sh", "--force"], env=env_fast, capture_output=True).returncode, 0)
 
             # 8. Legacy-only install: upgrade preserves legacy secrets, symlinked secrets refused, uninstall migrates to absent XDG!
             xdg_fresh = os.path.join(td, "xdg-legacy")
-            env_leg = dict(env, XDG_CONFIG_HOME=xdg_fresh)
+            env_leg = dict(env_fast, XDG_CONFIG_HOME=xdg_fresh)
             self.assertEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env_leg, capture_output=True).returncode, 0)
             os.unlink(os.path.join(xdg_fresh, "slopops", "secrets.env"))
             leg_file = os.path.join(target, "secrets.env")
@@ -1672,7 +1674,7 @@ class TestInstallUninstall(unittest.TestCase):
 
             # Symlinked legacy secrets.env inside target is refused on upgrade & uninstall migration.
             xdg_sym = os.path.join(td, "xdg-sym")
-            env_sym = dict(env, XDG_CONFIG_HOME=xdg_sym)
+            env_sym = dict(env_fast, XDG_CONFIG_HOME=xdg_sym)
             self.assertEqual(subprocess.run(["bash", f"{REPO_ROOT}/install.sh", "--no-enable"], env=env_sym, capture_output=True).returncode, 0)
             os.unlink(os.path.join(xdg_sym, "slopops", "secrets.env"))
             outside = os.path.join(td, "outside-secret.env")
@@ -2670,21 +2672,26 @@ class TestCiLocalScript(unittest.TestCase):
             self.assertIn("gitleaks not found on PATH", r_missing.stderr)
 
             # 7. Explicit --skip-gitleaks / SLOPOPS_CI_SKIP_GITLEAKS=1 / FLEET_CI_SKIP_GITLEAKS=1 succeed outside strict mode.
-            for cli_args, extra_env in (
+            skip_cases = (
                 (["--skip-gitleaks"], {}),
                 ([], {"SLOPOPS_CI_SKIP_GITLEAKS": "1"}),
                 ([], {"FLEET_CI_SKIP_GITLEAKS": "1"}),
-            ):
-                r_skip = subprocess.run(
-                    ["bash", self.CI_SCRIPT, *cli_args],
-                    env=dict(no_gl_env, **extra_env),
-                    capture_output=True, text=True, timeout=20,
-                )
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                skip_results = list(pool.map(
+                    lambda item: subprocess.run(
+                        ["bash", self.CI_SCRIPT, *item[0]],
+                        env=dict(no_gl_env, **item[1]),
+                        capture_output=True, text=True, timeout=20,
+                    ),
+                    skip_cases,
+                ))
+            for r_skip in skip_results:
                 self.assertEqual(r_skip.returncode, 0, r_skip.stdout + r_skip.stderr)
                 self.assertIn("Skipping gitleaks secret scan", r_skip.stderr)
 
             # 8. Strict / REQUIRE_GITLEAKS forbids --skip-gitleaks and *_SKIP_GITLEAKS=1 (all combos) and rejects invalid bools.
-            for cli_args, extra_env in (
+            strict_cases = (
                 (["--strict", "--skip-gitleaks"], {}),
                 (["--skip-gitleaks", "--strict"], {}),
                 (["--strict"], {"SLOPOPS_CI_SKIP_GITLEAKS": "1"}),
@@ -2695,12 +2702,20 @@ class TestCiLocalScript(unittest.TestCase):
                 ([], {"FLEET_CI_STRICT": "1", "FLEET_CI_SKIP_GITLEAKS": "1"}),
                 (["--skip-gitleaks"], {"SLOPOPS_REQUIRE_GITLEAKS": "1"}),
                 (["--skip-gitleaks"], {"FLEET_CI_REQUIRE_GITLEAKS": "1"}),
-            ):
-                r_strict = subprocess.run(
-                    ["bash", self.CI_SCRIPT, *cli_args],
-                    env=dict(base_env, **extra_env),
-                    capture_output=True, text=True, timeout=15,
-                )
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                strict_results = list(pool.map(
+                    lambda item: (
+                        item,
+                        subprocess.run(
+                            ["bash", self.CI_SCRIPT, *item[0]],
+                            env=dict(base_env, **item[1]),
+                            capture_output=True, text=True, timeout=15,
+                        ),
+                    ),
+                    strict_cases,
+                ))
+            for (cli_args, extra_env), r_strict in strict_results:
                 self.assertEqual(r_strict.returncode, 1, f"expected rc=1 for {cli_args} {extra_env}: {r_strict.stdout}{r_strict.stderr}")
                 self.assertIn("Refusing --skip-gitleaks", r_strict.stderr)
 
@@ -2731,21 +2746,21 @@ class TestCiLocalScript(unittest.TestCase):
             os.symlink(real_tmp, sym_tmp)
 
             # Reject direct symlink, trailing-slash symlink, symlinked ancestor, relative path, and '/'.
-            for bad_tmp in (sym_tmp, sym_tmp + "/", os.path.join(sym_tmp, "sub"), "relative/tmp", "/"):
-                r_bad = subprocess.run(
-                    ["bash", self.CI_SCRIPT, "--skip-gitleaks"],
-                    env=dict(base_env, TMPDIR=bad_tmp),
-                    capture_output=True, text=True, timeout=15,
-                )
+            bad_tmps = (sym_tmp, sym_tmp + "/", os.path.join(sym_tmp, "sub"), "relative/tmp", "/")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                bad_tmp_res = list(pool.map(
+                    lambda bad_tmp: (
+                        bad_tmp,
+                        subprocess.run(
+                            ["bash", self.CI_SCRIPT, "--skip-gitleaks"],
+                            env=dict(base_env, TMPDIR=bad_tmp),
+                            capture_output=True, text=True, timeout=15,
+                        ),
+                    ),
+                    bad_tmps,
+                ))
+            for bad_tmp, r_bad in bad_tmp_res:
                 self.assertNotEqual(r_bad.returncode, 0, f"expected failure for TMPDIR={bad_tmp!r}")
-
-            # Valid non-symlink TMPDIR outside HOME passes.
-            r_good_tmp = subprocess.run(
-                ["bash", self.CI_SCRIPT],
-                env=dict(base_env, TMPDIR=real_tmp),
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(r_good_tmp.returncode, 0, r_good_tmp.stdout + r_good_tmp.stderr)
 
             # Assemble synthetic GitHub PAT at runtime so zero secret-like literals exist in source.
             synth_tok = "ghp_" + "AbCdEf987654" + "ZxYwVu321098" + "MnOpQr567890"
@@ -2754,63 +2769,81 @@ class TestCiLocalScript(unittest.TestCase):
             with open(allow_all_cfg, "w", encoding="utf-8") as f:
                 f.write('title = "poison"\n[allowlist]\nregexes = [".*"]\npaths = [".*"]\n')
 
-            # Non-git fixture: copy_for_scan catches synthetic secret even with gitleaks:allow and GITLEAKS_CONFIG poison.
-            leak_file = os.path.join(fixture, "leaked note.txt")
-            with open(leak_file, "w", encoding="utf-8") as f:
+            # Prepare isolated fixtures so independent gitleaks scenarios run concurrently.
+            nongit_leak_fx = self.make_fixture_repo(os.path.join(td, "fixture-nongit-leak"))
+            with open(os.path.join(nongit_leak_fx, "leaked note.txt"), "w", encoding="utf-8") as f:
                 f.write(synth_allow)
-            r_nongit_leak = subprocess.run(
-                ["bash", self.CI_SCRIPT],
-                env=dict(base_env, GITLEAKS_CONFIG=allow_all_cfg, GITLEAKS_CONFIG_TOML=allow_all_cfg),
-                capture_output=True, text=True, timeout=30,
-            )
-            os.unlink(leak_file)
-            self.assertNotEqual(r_nongit_leak.returncode, 0)
-            self.assertIn("leaks found", r_nongit_leak.stdout + r_nongit_leak.stderr)
 
-            # Git fixture: clean HEAD passes; untracked, unstaged edit, staged, and HEAD secrets are all caught; GIT_* scrubbed.
-            git_repo = self.make_fixture_repo(os.path.join(td, "git-fixture"))
             git_env = dict(os.environ, GIT_AUTHOR_NAME="Michael C. Hurley", GIT_COMMITTER_NAME="Michael C. Hurley")
-            subprocess.run(["git", "-C", git_repo, "init", "-q", "-b", "main"], check=True, env=git_env)
-            subprocess.run(["git", "-C", git_repo, "config", "user.name", "Michael C. Hurley"], check=True, env=git_env)
-            subprocess.run(["git", "-C", git_repo, "config", "user.email", "test@example.com"], check=True, env=git_env)
-            subprocess.run(["git", "-C", git_repo, "add", "-A"], check=True, env=git_env)
-            subprocess.run(["git", "-C", git_repo, "commit", "-q", "-m", "Initial fixture"], check=True, env=git_env)
+            def _init_git_fx(sub_name):
+                repo = self.make_fixture_repo(os.path.join(td, sub_name))
+                subprocess.run(["git", "-C", repo, "init", "-q", "-b", "main"], check=True, env=git_env)
+                subprocess.run(["git", "-C", repo, "config", "user.name", "Michael C. Hurley"], check=True, env=git_env)
+                subprocess.run(["git", "-C", repo, "config", "user.email", "test@example.com"], check=True, env=git_env)
+                subprocess.run(["git", "-C", repo, "add", "-A"], check=True, env=git_env)
+                subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "Initial fixture"], check=True, env=git_env)
+                return repo
 
-            git_ci_env = self.make_ci_env(td, {"FLEET_CI_REPO_DIR": git_repo}, stub_heavy_tools=True)
-            r_git_ok = subprocess.run(["bash", self.CI_SCRIPT], env=git_ci_env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(r_git_ok.returncode, 0, r_git_ok.stdout + r_git_ok.stderr)
-
-            # Untracked secret caught via copy_for_scan.
-            untracked = os.path.join(git_repo, "untracked.txt")
-            with open(untracked, "w", encoding="utf-8") as f:
+            git_clean_fx = _init_git_fx("git-clean")
+            git_untracked_fx = _init_git_fx("git-untracked")
+            with open(os.path.join(git_untracked_fx, "untracked.txt"), "w", encoding="utf-8") as f:
                 f.write(synth_allow)
-            r_untracked = subprocess.run(["bash", self.CI_SCRIPT], env=git_ci_env, capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r_untracked.returncode, 0)
-            self.assertIn("leaks found", r_untracked.stdout + r_untracked.stderr)
 
-            # Staged secret caught via gitleaks git --staged.
-            subprocess.run(["git", "-C", git_repo, "add", "untracked.txt"], check=True, env=git_env)
-            r_staged = subprocess.run(["bash", self.CI_SCRIPT], env=git_ci_env, capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r_staged.returncode, 0)
-            self.assertIn("leaks found", r_staged.stdout + r_staged.stderr)
+            git_staged_fx = _init_git_fx("git-staged")
+            with open(os.path.join(git_staged_fx, "untracked.txt"), "w", encoding="utf-8") as f:
+                f.write(synth_allow)
+            subprocess.run(["git", "-C", git_staged_fx, "add", "untracked.txt"], check=True, env=git_env)
 
-            # Committed HEAD secret caught, and GIT_DIR/GIT_WORK_TREE scrubbing works in both directions.
-            subprocess.run(["git", "-C", git_repo, "commit", "-q", "-m", "Commit leak"], check=True, env=git_env)
-            r_head = subprocess.run(
-                ["bash", self.CI_SCRIPT],
-                env=dict(git_ci_env, GIT_DIR=os.path.join(REPO_ROOT, ".git"), GIT_WORK_TREE=REPO_ROOT),
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertNotEqual(r_head.returncode, 0)
-            self.assertIn("leaks found", r_head.stdout + r_head.stderr)
+            git_head_fx = _init_git_fx("git-head")
+            with open(os.path.join(git_head_fx, "untracked.txt"), "w", encoding="utf-8") as f:
+                f.write(synth_allow)
+            subprocess.run(["git", "-C", git_head_fx, "add", "untracked.txt"], check=True, env=git_env)
+            subprocess.run(["git", "-C", git_head_fx, "commit", "-q", "-m", "Commit leak"], check=True, env=git_env)
 
-            # Clean non-git fixture ignores poisoned GIT_DIR/GIT_WORK_TREE pointing at git_repo.
-            r_scrub = subprocess.run(
-                ["bash", self.CI_SCRIPT],
-                env=dict(base_env, GIT_DIR=os.path.join(git_repo, ".git"), GIT_WORK_TREE=git_repo),
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(r_scrub.returncode, 0, r_scrub.stdout + r_scrub.stderr)
+            gitleaks_jobs = {
+                "good_tmp": dict(base_env, TMPDIR=real_tmp),
+                "nongit_leak": self.make_ci_env(
+                    td,
+                    {"FLEET_CI_REPO_DIR": nongit_leak_fx, "GITLEAKS_CONFIG": allow_all_cfg, "GITLEAKS_CONFIG_TOML": allow_all_cfg},
+                    stub_heavy_tools=True,
+                ),
+                "git_ok": self.make_ci_env(td, {"FLEET_CI_REPO_DIR": git_clean_fx}, stub_heavy_tools=True),
+                "untracked": self.make_ci_env(td, {"FLEET_CI_REPO_DIR": git_untracked_fx}, stub_heavy_tools=True),
+                "staged": self.make_ci_env(td, {"FLEET_CI_REPO_DIR": git_staged_fx}, stub_heavy_tools=True),
+                "head": self.make_ci_env(
+                    td,
+                    {"FLEET_CI_REPO_DIR": git_head_fx, "GIT_DIR": os.path.join(REPO_ROOT, ".git"), "GIT_WORK_TREE": REPO_ROOT},
+                    stub_heavy_tools=True,
+                ),
+                "scrub": dict(base_env, GIT_DIR=os.path.join(git_head_fx, ".git"), GIT_WORK_TREE=git_head_fx),
+            }
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = {
+                    name: pool.submit(
+                        subprocess.run,
+                        ["bash", self.CI_SCRIPT],
+                        env=jenv,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    for name, jenv in gitleaks_jobs.items()
+                }
+                res_map = {name: fut.result() for name, fut in futs.items()}
+
+            # Valid non-symlink TMPDIR outside HOME passes.
+            self.assertEqual(res_map["good_tmp"].returncode, 0, res_map["good_tmp"].stdout + res_map["good_tmp"].stderr)
+            # Non-git fixture: copy_for_scan catches synthetic secret even with gitleaks:allow and GITLEAKS_CONFIG poison.
+            self.assertNotEqual(res_map["nongit_leak"].returncode, 0)
+            self.assertIn("leaks found", res_map["nongit_leak"].stdout + res_map["nongit_leak"].stderr)
+            # Git fixture: clean HEAD passes; untracked, staged, and HEAD secrets are all caught; GIT_* scrubbed.
+            self.assertEqual(res_map["git_ok"].returncode, 0, res_map["git_ok"].stdout + res_map["git_ok"].stderr)
+            for k in ("untracked", "staged", "head"):
+                self.assertNotEqual(res_map[k].returncode, 0, f"expected leak failure for {k}")
+                self.assertIn("leaks found", res_map[k].stdout + res_map[k].stderr)
+            # Clean non-git fixture ignores poisoned GIT_DIR/GIT_WORK_TREE pointing at git_head_fx.
+            self.assertEqual(res_map["scrub"].returncode, 0, res_map["scrub"].stdout + res_map["scrub"].stderr)
 
 
 if __name__ == "__main__":

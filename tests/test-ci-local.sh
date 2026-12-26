@@ -29,8 +29,10 @@ declare -a GROUP_PIDS=()
 safe_rm_dir() {
   local d="$1"
   if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
-    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
-    rm -rf -- "$d"
+    rm -rf -- "$d" 2>/dev/null || {
+      find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} + 2>/dev/null || true
+      rm -rf -- "$d"
+    }
   fi
 }
 
@@ -143,20 +145,25 @@ ALLOW_TAG="gitleaks"
 ALLOW_TAG="${ALLOW_TAG}:allow"
 SYNTH_ALLOW_LINE="GITHUB_TOKEN=${SYNTH_TOKEN} # ${ALLOW_TAG}"
 
-make_stub_bin() {
-  local bin_dir="$1"
-  local inc_gitleaks="${2:-1}"
-  local inc_git="${3:-1}"
-  mkdir -p -- "$bin_dir"
+# Pre-build shared read-only stub bin templates once at startup instead of
+# resolving 26 Unix tools x 11 fixtures (~500 eliminated forks).
+SHARED_BIN_BASE="$TEST_ROOT/_shared_bin_base"
+SHARED_BIN_11="$TEST_ROOT/_shared_bin_11"
+SHARED_BIN_01="$TEST_ROOT/_shared_bin_01"
+SHARED_BIN_10="$TEST_ROOT/_shared_bin_10"
+SHARED_BIN_00="$TEST_ROOT/_shared_bin_00"
 
-  cat > "$bin_dir/omarchy" <<'EOF'
+init_shared_stub_bins() {
+  mkdir -p -- "$SHARED_BIN_BASE"
+
+  cat > "$SHARED_BIN_BASE/omarchy" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 exit 0
 EOF
-  chmod 0755 "$bin_dir/omarchy"
+  chmod 0755 "$SHARED_BIN_BASE/omarchy"
 
-  cat > "$bin_dir/qmllint-qt6" <<'EOF'
+  cat > "$SHARED_BIN_BASE/qmllint-qt6" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
@@ -173,29 +180,23 @@ case "${1:-}" in
     ;;
 esac
 EOF
-  chmod 0755 "$bin_dir/qmllint-qt6"
+  chmod 0755 "$SHARED_BIN_BASE/qmllint-qt6"
 
-  cat > "$bin_dir/node" <<'EOF'
+  cat > "$SHARED_BIN_BASE/node" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 exit 0
 EOF
-  chmod 0755 "$bin_dir/node"
+  chmod 0755 "$SHARED_BIN_BASE/node"
 
-  cat > "$bin_dir/quickshell" <<'EOF'
+  cat > "$SHARED_BIN_BASE/quickshell" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 exit 0
 EOF
-  chmod 0755 "$bin_dir/quickshell"
+  chmod 0755 "$SHARED_BIN_BASE/quickshell"
 
-  ln -sf "$REAL_PYTHON3" "$bin_dir/python3"
-  if [[ "$inc_gitleaks" == "1" ]]; then
-    ln -sf "$REAL_GITLEAKS" "$bin_dir/gitleaks"
-  fi
-  if [[ "$inc_git" == "1" ]]; then
-    ln -sf "$REAL_GIT" "$bin_dir/git"
-  fi
+  ln -sf "$REAL_PYTHON3" "$SHARED_BIN_BASE/python3"
 
   local tool resolved
   for tool in \
@@ -203,12 +204,23 @@ EOF
     tr cat uname sort tail head ls stat wc readlink; do
     if resolved="$(command -v "$tool" 2>/dev/null)"; then
       resolved="$(readlink -f -- "$resolved")"
-      if [[ ! -e "$bin_dir/$tool" ]]; then
-        ln -sf "$resolved" "$bin_dir/$tool"
+      if [[ ! -e "$SHARED_BIN_BASE/$tool" ]]; then
+        ln -sf "$resolved" "$SHARED_BIN_BASE/$tool"
       fi
     fi
   done
+
+  cp -a -- "$SHARED_BIN_BASE" "$SHARED_BIN_00"
+  cp -a -- "$SHARED_BIN_BASE" "$SHARED_BIN_10"
+  ln -sf "$REAL_GITLEAKS" "$SHARED_BIN_10/gitleaks"
+  cp -a -- "$SHARED_BIN_BASE" "$SHARED_BIN_01"
+  ln -sf "$REAL_GIT" "$SHARED_BIN_01/git"
+  cp -a -- "$SHARED_BIN_BASE" "$SHARED_BIN_11"
+  ln -sf "$REAL_GITLEAKS" "$SHARED_BIN_11/gitleaks"
+  ln -sf "$REAL_GIT" "$SHARED_BIN_11/git"
 }
+
+init_shared_stub_bins
 
 populate_stub_repo() {
   local repo_dir="$1"
@@ -333,10 +345,14 @@ make_fixture_case() {
   FX_DIR="$TEST_ROOT/$name"
   FX_HOME="$FX_DIR/home"
   FX_TMP="$FX_HOME/tmp"
-  FX_BIN="$FX_DIR/bin"
+  case "${inc_gl}${inc_git}" in
+    11) FX_BIN="$SHARED_BIN_11" ;;
+    01) FX_BIN="$SHARED_BIN_01" ;;
+    10) FX_BIN="$SHARED_BIN_10" ;;
+    *)  FX_BIN="$SHARED_BIN_00" ;;
+  esac
   FX_REPO="$FX_DIR/repo"
   mkdir -p -- "$FX_TMP" "$FX_HOME/omarchy/shell"
-  make_stub_bin "$FX_BIN" "$inc_gl" "$inc_git"
   populate_stub_repo "$FX_REPO"
   if [[ "$do_git" == "1" ]]; then
     init_git_fixture "$FX_REPO"
@@ -646,9 +662,9 @@ assert_match "Symlinks are forbidden" "zero symlinks msg"
 pass "TMPDIR, HOME/.cache, .git, and zero-symlink path hardening"
 }
 
-# 6. R2 git gitleaks scans (clean, staged, unstaged allow-bypass, deletion, HEAD~1 under clean HEAD, src/target, unborn scans_run==0)
-group_6() {
-make_fixture_case "gitleaks-git" 1 1 1
+# 6a. R2 git gitleaks scans (clean, staged, unstaged allow-bypass, deletion)
+group_6a() {
+make_fixture_case "gitleaks-git-a" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 0 "clean git repo passes"
@@ -673,6 +689,12 @@ rm -f -- "$FX_REPO/deleteme.txt"
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 git_clean "$FX_REPO" checkout -q -- deleteme.txt
 assert_rc 0 "unstaged deletion passes cleanly"
+pass "R2 git gitleaks scans part 1 (clean, staged, unstaged allow-bypass, deletion)"
+}
+
+# 6b. R2 git gitleaks scans (src/target, HEAD~1 under clean HEAD, unborn scans_run==0)
+group_6b() {
+make_fixture_case "gitleaks-git-b" 1 1 1
 
 mkdir -p -- "$FX_REPO/src/target"
 printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/target/leak.txt"
@@ -704,7 +726,7 @@ EOF
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "unborn empty git repo with '*' .gitignore fails closed (scans_run == 0)"
 assert_match "No commits, staged changes, or working-tree files were scanned" "scans_run == 0 msg"
-pass "R2 git gitleaks scans (staged, HEAD~1 under clean HEAD, unstaged allow-bypass, deletion, src/target, scans_run==0)"
+pass "R2 git gitleaks scans part 2 (src/target, HEAD~1 under clean HEAD, scans_run==0)"
 }
 
 # 7. Non-git gitleaks scans (clean, src/target secret, copied==0 fail-closed)
@@ -743,9 +765,9 @@ assert_match "No files found to scan in non-git directory" "non-git copied==0 ms
 pass "non-git gitleaks scans (clean, src/target secret, copied==0 fail-closed)"
 }
 
-# 8. Dual-dir_fd O_NOFOLLOW & O_NONBLOCK direct verification (via Stage-7 hook after Stage 2 zero-symlinks passes)
-group_8() {
-EXT_DIR="$TEST_ROOT/external-escape"
+# 8a. Dual-dir_fd O_NOFOLLOW & O_NONBLOCK direct verification (git mode)
+group_8a() {
+EXT_DIR="$TEST_ROOT/external-escape-git"
 mkdir -p -- "$EXT_DIR"
 printf 'outside secret\n' > "$EXT_DIR/outside.txt"
 
@@ -799,6 +821,28 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 rm -f -- "$FX_REPO/pipe.fifo"
 assert_rc 1 "git copy_for_scan_batch rejects FIFO via O_NONBLOCK without hanging"
 assert_match "refusing non-regular file" "git FIFO msg"
+pass "dual-dir_fd O_NOFOLLOW symlink escape, broken symlink, ancestor dir, and O_NONBLOCK FIFO rejection (git)"
+}
+
+# 8b. Dual-dir_fd O_NOFOLLOW & O_NONBLOCK direct verification (non-git mode)
+group_8b() {
+EXT_DIR="$TEST_ROOT/external-escape-nongit"
+mkdir -p -- "$EXT_DIR"
+printf 'outside secret\n' > "$EXT_DIR/outside.txt"
+
+write_stage7_hook() {
+  local repo_dir="$1"
+  local body="$2"
+  cat > "$repo_dir/tests/test_smoke.py" <<EOF
+import os
+import shutil
+import unittest
+
+class Smoke(unittest.TestCase):
+    def test_ok(self):
+${body}
+EOF
+}
 
 make_fixture_case "nofollow-nongit" 1 1 0
 rm -f -- "$FX_REPO/tests/test-ci-local.sh"
@@ -826,33 +870,43 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 rm -f -- "$FX_REPO/pipe.fifo"
 assert_rc 1 "non-git copy_for_scan_batch rejects FIFO via O_NONBLOCK without hanging"
 assert_match "refusing non-regular file" "nongit FIFO msg"
-pass "dual-dir_fd O_NOFOLLOW symlink escape, broken symlink, ancestor dir, and O_NONBLOCK FIFO rejection (git & non-git)"
+pass "dual-dir_fd O_NOFOLLOW symlink escape, broken symlink, linkdir, and O_NONBLOCK FIFO rejection (non-git)"
 }
 
-# Run independent groups 1..8 with modest bounded parallelism (default 3, max 4)
-# so CPU/RAM stay modest while cutting wall time; group 9 runs last as a barrier
+# Run independent balanced groups with bounded parallelism (default min(nproc, 6), max 8)
+# so CPU/RAM stay bounded while cutting wall time; group 9 runs last as a barrier
 # to verify zero leaked /tmp/so-u.* directories across all groups.
-MAX_JOBS="${CI_TEST_JOBS:-3}"
+DEFAULT_JOBS=4
+if command -v nproc >/dev/null 2>&1; then
+  _ncpu="$(nproc 2>/dev/null || echo 4)"
+  if [[ "$_ncpu" =~ ^[0-9]+$ ]]; then
+    DEFAULT_JOBS="$_ncpu"
+    (( DEFAULT_JOBS > 6 )) && DEFAULT_JOBS=6
+    (( DEFAULT_JOBS < 2 )) && DEFAULT_JOBS=2
+  fi
+fi
+MAX_JOBS="${CI_TEST_JOBS:-$DEFAULT_JOBS}"
 if [[ ! "$MAX_JOBS" =~ ^[0-9]+$ ]] || (( MAX_JOBS < 1 )); then
-  MAX_JOBS=3
-elif (( MAX_JOBS > 4 )); then
-  MAX_JOBS=4
+  MAX_JOBS="$DEFAULT_JOBS"
+elif (( MAX_JOBS > 8 )); then
+  MAX_JOBS=8
 fi
 
 declare -a GROUP_PIDS=()
-declare -a GROUP_IDS=(1 2 3 4 5 6 7 8)
+declare -a GROUP_FUNCS=(group_1 group_2 group_3 group_4 group_5 group_6a group_6b group_7 group_8a group_8b)
 if (( MAX_JOBS == 1 )); then
-  for gid in "${GROUP_IDS[@]}"; do
-    "group_${gid}"
+  for gfn in "${GROUP_FUNCS[@]}"; do
+    "$gfn"
   done
 else
   running=0
-  for gid in "${GROUP_IDS[@]}"; do
+  for idx in "${!GROUP_FUNCS[@]}"; do
+    gfn="${GROUP_FUNCS[$idx]}"
     (
       set -euo pipefail
-      "group_${gid}"
-    ) > "$TEST_ROOT/group-${gid}.log" 2>&1 &
-    GROUP_PIDS[$gid]=$!
+      "$gfn"
+    ) > "$TEST_ROOT/${gfn}.log" 2>&1 &
+    GROUP_PIDS[$idx]=$!
     running=$((running + 1))
     if (( running >= MAX_JOBS )); then
       wait -n || true
@@ -861,11 +915,12 @@ else
   done
 
   failed_group=0
-  for gid in "${GROUP_IDS[@]}"; do
+  for idx in "${!GROUP_FUNCS[@]}"; do
+    gfn="${GROUP_FUNCS[$idx]}"
     rc=0
-    wait "${GROUP_PIDS[$gid]}" || rc=$?
-    if [[ -f "$TEST_ROOT/group-${gid}.log" ]]; then
-      cat "$TEST_ROOT/group-${gid}.log"
+    wait "${GROUP_PIDS[$idx]}" || rc=$?
+    if [[ -f "$TEST_ROOT/${gfn}.log" ]]; then
+      cat "$TEST_ROOT/${gfn}.log"
     fi
     if (( rc != 0 )); then
       failed_group=1
