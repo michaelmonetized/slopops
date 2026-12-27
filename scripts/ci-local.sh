@@ -128,7 +128,11 @@ bootstrap_path() {
   IFS=':' read -r -a old_entries <<< "${PATH:-}"
   for entry in "${old_entries[@]}"; do
     [[ -n "$entry" ]] || continue
-    case "$entry" in
+    local entry_norm="$entry"
+    while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
+      entry_norm="${entry_norm%/}"
+    done
+    case "$entry_norm" in
       */mise/shims|*/.vite-plus/bin)
         deferred_shims+=("$entry")
         continue
@@ -491,7 +495,10 @@ if not tmp_canon or not tmp_canon.startswith(canon_home + "/"):
         die(f"Refusing symlinked cache directory: {cache_dir}")
     if os.path.exists(cache_dir) and not os.path.isdir(cache_dir):
         die(f"Cache path exists and is not a directory: {cache_dir}")
-    os.makedirs(cache_dir, exist_ok=True)
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except OSError as exc:
+        die(f"Failed to create cache directory {cache_dir}: {exc}")
     cache_canon = validate_dir("tmpdir", cache_dir, "cache directory")
     if cache_canon == repo_dir or cache_canon.startswith(repo_dir + "/"):
         die(f"Refusing cache directory inside repository directory: {cache_canon}")
@@ -1235,7 +1242,8 @@ import subprocess
 import sys
 import unittest
 
-sys.path.insert(0, os.path.abspath("tests"))
+tests_dir = os.path.abspath("tests")
+sys.path.insert(0, tests_dir)
 loader = unittest.TestLoader()
 suite = loader.discover("tests")
 
@@ -1257,24 +1265,26 @@ walk(suite)
 
 if len(classes) <= 1 or any(c.startswith("unittest.") for c in classes):
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    raise SystemExit(0 if result.wasSuccessful() else 1)
+    raise SystemExit(0 if (result.wasSuccessful() and result.testsRun > 0) else 1)
 
 max_workers = max(1, min(os.cpu_count() or 2, 4, len(classes)))
-env = dict(os.environ)
-env["PYTHONPATH"] = os.path.abspath("tests") + (
-    os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+worker_code = (
+    "import sys, unittest; "
+    "sys.path.insert(0, sys.argv[1]); "
+    "suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[2]); "
+    "res = unittest.TextTestRunner(verbosity=2).run(suite); "
+    "sys.exit(0 if (res.wasSuccessful() and res.testsRun > 0) else 1)"
 )
 
 def run_cls(qual):
     proc = subprocess.run(
-        [sys.executable, "-B", "-m", "unittest", "-v", qual],
-        env=env,
+        [sys.executable, "-B", "-c", worker_code, tests_dir, qual],
         capture_output=True,
         text=True,
     )
     return qual, proc.returncode, proc.stdout, proc.stderr
 
-failed = 0
+failed_workers = []
 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
     for qual, rc, out, err in pool.map(run_cls, classes):
         if out:
@@ -1282,9 +1292,13 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         if err:
             sys.stderr.write(err)
         if rc != 0:
-            failed += 1
+            failed_workers.append((qual, rc))
 
-raise SystemExit(1 if failed else 0)
+if failed_workers:
+    for qual, rc in failed_workers:
+        sys.stderr.write(f"ERROR [ci-local]: unittest worker failed: {qual} (exit {rc})\n")
+    raise SystemExit(1)
+raise SystemExit(0)
 PY
 }
 run_stage "python3 unittest suite" run_unittests

@@ -4,21 +4,31 @@
 
 export PYTHONDONTWRITEBYTECODE=1
 
-# Resolve python3 bypassing slow/XDG-sensitive mise shims when a real interpreter
-# is available on PATH (pure bash builtins, zero subshell forks).
+# Resolve python3 bypassing slow/XDG-sensitive mise/vite-plus shims when a real
+# interpreter is available on PATH (pure bash builtins, zero subshell forks).
 slopops_resolve_python() {
   local -a _dirs=()
-  local d first="" fallback=""
+  local d d_norm cand first="" fallback=""
   IFS=':' read -r -a _dirs <<< "${PATH:-}"
-  for d in "${_dirs[@]}"; do
-    [[ -n "$d" && -x "$d/python3" && ! -d "$d/python3" ]] || continue
-    if [[ "$d" == */mise/shims ]]; then
-      [[ -z "$fallback" ]] && fallback="$d/python3"
-      continue
-    fi
-    first="$d/python3"
-    break
-  done
+  if (( ${#_dirs[@]} > 0 )); then
+    for d in "${_dirs[@]}"; do
+      [[ -n "$d" ]] || continue
+      d_norm="$d"
+      while [[ "$d_norm" != "/" && "$d_norm" == */ ]]; do
+        d_norm="${d_norm%/}"
+      done
+      cand="${d_norm%/}/python3"
+      [[ -f "$cand" && -x "$cand" ]] || continue
+      case "$d_norm" in
+        */mise/shims|*/.vite-plus/bin)
+          [[ -z "$fallback" ]] && fallback="$cand"
+          continue
+          ;;
+      esac
+      first="$cand"
+      break
+    done
+  fi
   SLOPOPS_PYTHON="${first:-${fallback:-python3}}"
 }
 

@@ -289,14 +289,15 @@ The script checks zero symlinks, Bash syntax (`bash -n` and optional `shellcheck
 - `lib.js` -- shared QML formatting, path/URL validation, and badge state helpers
 - `bits/` -- reusable QML row (`LineRow.qml`) and status indicator (`StatusLight.qml`) components
 - `tabs/` -- one QML view per tab (`FleetTab.qml`, `DeploymentsTab.qml`, `SentryTab.qml`, `TrafficTab.qml`, `IssuesTab.qml`)
-- `scripts/_env.sh` -- safe allowlisted `secrets.env` loader (pure bash, no shell execution)
-- `scripts/_http.py` -- shared stdlib HTTP client, redirect/origin guards, and per-UID cache helper
+- `scripts/_env.sh` -- safe allowlisted `secrets.env` loader and shim-bypass `python3` resolver (pure bash, no shell execution)
+- `scripts/_http.py` -- shared stdlib HTTP/1.1 keep-alive pooled client, redirect/origin guards, and bounded per-UID cache helper
 - `scripts/*.sh` -- JSON data fetchers (`vercel.sh`, `sentry.sh`, `posthog.sh`, `issues.sh`, `status.sh`, `fleet.sh` back-compat shim) and Sentry-to-GitHub promoter (`promote.sh`)
 - `scripts/t3envs` -- Tailscale fleet inspector, live T3 Code MCP probe, and quick-shell launcher
 - `scripts/ci-local.sh` -- local CI runner (symlinks, Bash/Python syntax, `omarchy plugin validate`, Qt6 `qmllint`, `unittest`, and `gitleaks`)
 - `install.sh`, `uninstall.sh` -- idempotent local installer and uninstaller
 - `secrets.env.example` -- credential template (never commit real `secrets.env`)
 - `tests/test_slopops.py` -- stdlib unit, install/uninstall, config-parity, and QML regression tests
+- `tests/test-ci-local.sh` -- offline R2 regression test suite for `scripts/ci-local.sh`
 - `CONTRIBUTING.md` -- local CI workflow, contributor hygiene, and maintainer release procedure
 - `.github/workflows/ci.yml`, `.github/dependabot.yml` -- disabled legacy GitHub Actions workflow (superseded by local CI via `scripts/ci-local.sh`) and Dependabot config
 - `docs/preview.png` -- synthetic-data headless popup preview image used in documentation

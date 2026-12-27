@@ -116,17 +116,23 @@ if not is_loopback_origin(origin):
 out["origin"] = origin
 tokdir = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "slopops")
 tokfile = os.path.join(tokdir, "t3-mcp-token")
+def clean_token(val):
+    tok = (val or "").strip()
+    if not tok or any(c in tok for c in ("\r", "\n", "\x00")):
+        return None
+    return tok
 def read_token():
     fd = -1
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(tokfile, flags)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
             return None
-        with os.fdopen(fd, "r") as f:
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = -1
-            return f.read().strip() or None
-    except OSError:
+            return clean_token(f.read(8192))
+    except (OSError, UnicodeDecodeError):
         return None
     finally:
         if fd >= 0:
@@ -147,7 +153,8 @@ def mint_token():
     except (OSError, subprocess.SubprocessError):
         return None
     lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
-    if r.returncode != 0 or not lines:
+    minted = clean_token(lines[-1]) if (r.returncode == 0 and lines) else None
+    if not minted:
         return None
     tmp = os.path.join(tokdir, ".t3-mcp-token.tmp.%d.%d" % (os.getpid(), time.monotonic_ns()))
     fd = -1
@@ -163,11 +170,12 @@ def mint_token():
         else:
             os.mkdir(tokdir, 0o700)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as f:
             fd = -1
-            f.write(lines[-1] + "\n")
+            f.write(minted + "\n")
         os.replace(tmp, tokfile)
-        return lines[-1]
+        return minted
     except OSError:
         if fd >= 0:
             try:
@@ -198,13 +206,18 @@ class Mcp:
                 pass
             self.conn = None
     def _ensure_conn(self, timeout):
-        if self.conn is None:
-            cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
-            self.conn = cls(self.host, self.port, timeout=timeout)
-        else:
+        if self.conn is not None:
             self.conn.timeout = timeout
             if self.conn.sock is not None:
-                self.conn.sock.settimeout(timeout)
+                try:
+                    self.conn.sock.settimeout(timeout)
+                    return self.conn
+                except OSError:
+                    self.close()
+            else:
+                return self.conn
+        cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+        self.conn = cls(self.host, self.port, timeout=timeout)
         return self.conn
     def post(self, body):
         payload = json.dumps(body).encode()
@@ -227,11 +240,17 @@ class Mcp:
                 cl = r.getheader("content-length")
                 ct = (r.getheader("content-type") or "").lower()
                 if status == 401:
-                    r.read(4096)
+                    try:
+                        r.read(4096)
+                    except (OSError, http.client.HTTPException):
+                        pass
                     self.close()
                     raise Unauthorized()
                 if status not in (200, 202):
-                    r.read(4096)
+                    try:
+                        r.read(4096)
+                    except (OSError, http.client.HTTPException):
+                        pass
                     self.close()
                     raise RuntimeError("HTTP %d" % status)
                 if cl and cl.strip().isascii() and cl.strip().isdigit() and int(cl.strip()) > MAX_BYTES:
@@ -241,7 +260,8 @@ class Mcp:
                 if len(raw_bytes) > MAX_BYTES:
                     self.close()
                     raise RuntimeError("MCP response too large")
-                if (r.getheader("connection") or "").lower() == "close" or r.will_close:
+                conn_hdrs = [t.strip().lower() for t in (r.getheader("connection") or "").split(",")]
+                if "close" in conn_hdrs or r.will_close or not r.isclosed():
                     self.close()
             except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
                 self.close()
@@ -260,22 +280,38 @@ class Mcp:
             if ct.startswith("text/event-stream"):
                 for line in raw.splitlines():
                     if line.startswith("data:"):
-                        m = json.loads(line[5:])
-                        if "id" in m:
+                        chunk = line[5:].strip()
+                        if not chunk:
+                            continue
+                        try:
+                            m = json.loads(chunk)
+                        except ValueError:
+                            continue
+                        if isinstance(m, dict) and "id" in m:
                             return m
                 return None
             return json.loads(raw)
     def rpc(self, method, params):
         self.n += 1
         m = self.post({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
-        if not m or "error" in m:
-            raise RuntimeError("%s: %s" % (method, (m or {}).get("error")))
+        if not isinstance(m, dict) or "error" in m:
+            raise RuntimeError("%s: %s" % (method, (m if isinstance(m, dict) else {}).get("error")))
+        if "result" not in m:
+            raise RuntimeError("%s: missing result" % method)
         return m["result"]
     def call(self, name, args):
         res = self.rpc("tools/call", {"name": name, "arguments": args})
+        if not isinstance(res, dict):
+            raise RuntimeError("%s: unexpected tool result" % name)
         if res.get("isError"):
-            raise RuntimeError("".join(c.get("text", "") for c in res.get("content", []))[:200])
-        return res.get("structuredContent") or json.loads(res["content"][0]["text"])
+            content = res.get("content") if isinstance(res.get("content"), list) else []
+            raise RuntimeError("".join(c.get("text") for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))[:200])
+        if "structuredContent" in res and res["structuredContent"] is not None:
+            return res["structuredContent"]
+        content = res.get("content")
+        if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+            return json.loads(content[0]["text"])
+        raise RuntimeError("%s: empty tool result" % name)
 def probe(token):
     mcp = Mcp(token)
     try:
@@ -283,9 +319,11 @@ def probe(token):
                                "clientInfo": {"name": "slopops-t3envs", "version": "0.1.0"}})
         mcp.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         env = mcp.call("t3_environment_read", {})
+        if not isinstance(env, dict):
+            env = {}
         out.update({"label": env.get("label"), "version": env.get("serverVersion"),
                     "environmentId": env.get("environmentId"), "platform": env.get("platform")})
-        projects, cursor, seen_cursors = [], None, set()
+        projects, seen_pids, cursor, seen_cursors = [], set(), None, set()
         for _ in range(MAX_PAGES):
             if remaining(1.0) <= 0:
                 break
@@ -293,19 +331,28 @@ def probe(token):
             if cursor is not None:
                 a["cursor"] = cursor
             page = mcp.call("t3_project_list", a)
-            projects += [p for p in page.get("projects", []) if not p.get("deletedAt")]
+            if not isinstance(page, dict):
+                break
+            for p in page.get("projects") or []:
+                if not isinstance(p, dict) or p.get("deletedAt"):
+                    continue
+                pid = p.get("id")
+                if not pid or pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                projects.append(p)
             cursor = page.get("nextCursor")
             if cursor is None or cursor in seen_cursors:
                 break
             seen_cursors.add(cursor)
         active_by_proj = None
         if projects:
+            counts, seen_tids, t_cursor, t_seen = {}, set(), None, set()
+            got_valid_page = False
             try:
-                counts, t_cursor, t_seen, complete = {}, None, set(), True
                 for _ in range(MAX_PAGES):
                     if remaining(1.0) <= 0:
                         active_by_proj = counts
-                        complete = False
                         break
                     ta = {"allProjects": True, "statuses": ACTIVE, "settled": False, "limit": 100}
                     if t_cursor is not None:
@@ -313,29 +360,35 @@ def probe(token):
                     tpage = mcp.call("t3_thread_list", ta)
                     threads = tpage.get("threads") if isinstance(tpage, dict) else None
                     if not isinstance(threads, list):
-                        complete = False
+                        if got_valid_page:
+                            active_by_proj = counts
                         break
+                    got_valid_page = True
                     for th in threads:
                         if isinstance(th, dict):
+                            tid = th.get("id")
+                            if tid is not None:
+                                if tid in seen_tids:
+                                    continue
+                                seen_tids.add(tid)
                             pid = th.get("projectId")
                             if pid:
                                 counts[pid] = counts.get(pid, 0) + 1
                     t_cursor = tpage.get("nextCursor")
                     if t_cursor is None or t_cursor in t_seen:
+                        active_by_proj = counts
                         break
                     t_seen.add(t_cursor)
                 else:
-                    if t_cursor is not None:
-                        complete = False
-                if complete:
-                    active_by_proj = counts
+                    if got_valid_page:
+                        active_by_proj = counts
             except Unauthorized:
                 raise
-            except (TimeoutError, socket.timeout):
-                # Never fall back to N per-project calls after a timeout on an overloaded server.
+            except (TimeoutError, socket.timeout, OSError):
+                # Never fall back to N per-project calls after a timeout/network error on an overloaded server.
                 active_by_proj = counts
             except Exception:
-                active_by_proj = None
+                active_by_proj = counts if got_valid_page else None
         active, rows = 0, []
         if active_by_proj is not None:
             for p in projects[:MAX_THREAD_PROJECTS]:
@@ -343,13 +396,22 @@ def probe(token):
                 active += n
                 rows.append({"id": p["id"], "title": p.get("title") or "", "root": p.get("workspaceRoot") or "", "active": n})
         else:
+            timed_out = False
             for p in projects[:MAX_THREAD_PROJECTS]:
-                if remaining(1.0) <= 0:
-                    break
-                try:
-                    n = int(mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1}).get("total") or 0)
-                except (TimeoutError, socket.timeout):
-                    break
+                n = 0
+                if not timed_out:
+                    if remaining(1.0) <= 0:
+                        timed_out = True
+                    else:
+                        try:
+                            tres = mcp.call("t3_thread_list", {"projectId": p["id"], "statuses": ACTIVE, "settled": False, "limit": 1})
+                            n = int(tres.get("total") or 0) if isinstance(tres, dict) else 0
+                        except Unauthorized:
+                            raise
+                        except (TimeoutError, socket.timeout, OSError):
+                            timed_out = True
+                        except Exception:
+                            n = 0
                 active += n
                 rows.append({"id": p["id"], "title": p.get("title") or "", "root": p.get("workspaceRoot") or "", "active": n})
         rows.sort(key=lambda r: (-r["active"], r["title"].lower()))
@@ -375,8 +437,9 @@ except Unauthorized:
 except Exception as e:
     err_s = (str(e) or e.__class__.__name__)
     if token:
-        err_s = err_s.replace(token, "[redacted]")
-    out["t3"] = "down"; out["error"] = err_s[:200]
+        err_s = err_s.replace(token, "[redacted]").replace(repr(token)[1:-1], "[redacted]")
+    err_s = "".join(" " if ord(c) < 0x20 or ord(c) == 0x7F else c for c in err_s)
+    out["t3"] = "down"; out["error"] = " ".join(err_s.split())[:200]
 done()
 '''.replace("__ACTIVE__", json.dumps(ACTIVE))
 
@@ -405,8 +468,8 @@ const isLoopbackOrigin = (u) => {
   } catch { return false; }
 };
 const ACTIVE = __ACTIVE__;
-const exe = (p) => { try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; } };
-const t3 = [...(process.env.PATH || "").split(":").map((d) => path.join(d, "t3")),
+const exe = (p) => { try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; } };
+const t3 = [...(process.env.PATH || "").split(":").filter(Boolean).map((d) => path.join(d, "t3")),
   path.join(os.homedir(), ".local/bin/t3"), path.join(home, "bin/t3"), "/opt/homebrew/bin/t3", "/usr/local/bin/t3"].find(exe);
 let origin = "";
 for (const rtPath of [path.join(home, "userdata/server-runtime.json"), path.join(home, "server-runtime.json"), path.join(home, "dev/server-runtime.json")]) {
@@ -419,12 +482,24 @@ for (const rtPath of [path.join(home, "userdata/server-runtime.json"), path.join
 }
 const tokdir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "slopops");
 const tokfile = path.join(tokdir, "t3-mcp-token");
+const cleanToken = (val) => {
+  const tok = String(val || "").trim();
+  if (!tok || /[\r\n\x00]/.test(tok)) return null;
+  return tok;
+};
 const readToken = () => {
+  let fd = -1;
   try {
-    const st = fs.lstatSync(tokfile);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    return fs.readFileSync(tokfile, "utf8").trim() || null;
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+    fd = fs.openSync(tokfile, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return null;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
+    const buf = Buffer.alloc(8192);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    return cleanToken(buf.toString("utf8", 0, n));
   } catch { return null; }
+  finally { if (fd >= 0) { try { fs.closeSync(fd); } catch {} } }
 };
 const mintToken = () => {
   if (!(mint && t3)) return null;
@@ -433,8 +508,10 @@ const mintToken = () => {
   const r = cp.spawnSync(t3, ["auth", "session", "issue", "--scope", "orchestration:read", "--subject", "mcp-client",
     "--label", "slopops fleet", "--ttl", "90d", "--token-only"], { encoding: "utf8", timeout: tLeft });
   const lines = (r.stdout || "").split("\n").map((l) => l.trim()).filter(Boolean);
-  if (r.status !== 0 || !lines.length) return null;
+  const minted = r.status === 0 && lines.length ? cleanToken(lines[lines.length - 1]) : null;
+  if (!minted) return null;
   const tmp = path.join(tokdir, ".t3-mcp-token.tmp." + process.pid + "." + Date.now());
+  let fd = -1;
   try {
     const parent = path.dirname(tokdir);
     if (parent) fs.mkdirSync(parent, { recursive: true });
@@ -447,10 +524,16 @@ const mintToken = () => {
     } else {
       fs.mkdirSync(tokdir, { mode: 0o700 });
     }
-    fs.writeFileSync(tmp, lines[lines.length - 1] + "\n", { mode: 0o600, flag: "wx" });
+    const wflags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(tmp, wflags, 0o600);
+    fs.fchmodSync(fd, 0o600);
+    fs.writeSync(fd, minted + "\n", 0, "utf8");
+    fs.closeSync(fd);
+    fd = -1;
     fs.renameSync(tmp, tokfile);
-    return lines[lines.length - 1];
+    return minted;
   } catch {
+    if (fd >= 0) { try { fs.closeSync(fd); } catch {} }
     try { fs.unlinkSync(tmp); } catch {}
     return null;
   }
@@ -474,32 +557,55 @@ async function probe(token) {
     if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw new Error("MCP response too large");
     if (!raw.trim()) return null;
     if ((r.headers.get("content-type") || "").toLowerCase().startsWith("text/event-stream")) {
-      for (const line of raw.split("\n")) if (line.startsWith("data:")) { const m = JSON.parse(line.slice(5)); if ("id" in m) return m; }
+      for (const line of raw.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const chunk = line.slice(5).trim();
+        if (!chunk) continue;
+        try {
+          const m = JSON.parse(chunk);
+          if (m && typeof m === "object" && "id" in m) return m;
+        } catch {}
+      }
       return null;
     }
     return JSON.parse(raw);
   };
   const rpc = async (method, params) => {
     const m = await post({ jsonrpc: "2.0", id: ++n, method, params });
-    if (!m || m.error) throw new Error(method + ": " + JSON.stringify(m && m.error));
+    if (!m || typeof m !== "object" || m.error) throw new Error(method + ": " + JSON.stringify(m && m.error));
+    if (!("result" in m)) throw new Error(method + ": missing result");
     return m.result;
   };
   const call = async (name, args) => {
     const res = await rpc("tools/call", { name, arguments: args });
-    if (res.isError) throw new Error((res.content || []).map((c) => c.text || "").join("").slice(0, 200));
-    return res.structuredContent || JSON.parse(res.content[0].text);
+    if (!res || typeof res !== "object") throw new Error(name + ": unexpected tool result");
+    if (res.isError) {
+      const content = Array.isArray(res.content) ? res.content : [];
+      throw new Error(content.map((c) => (c && typeof c.text === "string" ? c.text : "")).join("").slice(0, 200));
+    }
+    if (res.structuredContent !== undefined && res.structuredContent !== null) return res.structuredContent;
+    if (Array.isArray(res.content) && res.content.length && res.content[0] && typeof res.content[0].text === "string") {
+      return JSON.parse(res.content[0].text);
+    }
+    throw new Error(name + ": empty tool result");
   };
   await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "slopops-t3envs", version: "0.1.0" } });
   await post({ jsonrpc: "2.0", method: "notifications/initialized" });
-  const env = await call("t3_environment_read", {});
+  const envRaw = await call("t3_environment_read", {});
+  const env = envRaw && typeof envRaw === "object" ? envRaw : {};
   Object.assign(out, { label: env.label, version: env.serverVersion, environmentId: env.environmentId, platform: env.platform });
-  let projects = [], cursor = null; const seenCursors = new Set();
+  const projects = [], seenPids = new Set(); let cursor = null; const seenCursors = new Set();
   for (let i = 0; i < MAX_PAGES; i++) {
     if (remaining(1000) <= 0) break;
     const a = { limit: 100 };
     if (cursor !== null && cursor !== undefined) a.cursor = cursor;
     const page = await call("t3_project_list", a);
-    projects = projects.concat((page.projects || []).filter((p) => !p.deletedAt));
+    if (!page || typeof page !== "object") break;
+    for (const p of (Array.isArray(page.projects) ? page.projects : [])) {
+      if (!p || typeof p !== "object" || p.deletedAt || !p.id || seenPids.has(p.id)) continue;
+      seenPids.add(p.id);
+      projects.push(p);
+    }
     cursor = page.nextCursor;
     if (cursor === null || cursor === undefined || seenCursors.has(cursor)) break;
     seenCursors.add(cursor);
@@ -507,29 +613,39 @@ async function probe(token) {
   let activeByProj = null;
   if (projects.length > 0) {
     const counts = Object.create(null);
+    const seenTids = new Set();
+    let gotValidPage = false;
     try {
-      let tCursor = null; const tSeen = new Set(); let complete = true;
+      let tCursor = null; const tSeen = new Set();
       for (let i = 0; i < MAX_PAGES; i++) {
-        if (remaining(1000) <= 0) { activeByProj = counts; complete = false; break; }
+        if (remaining(1000) <= 0) { activeByProj = counts; break; }
         const ta = { allProjects: true, statuses: ACTIVE, settled: false, limit: 100 };
         if (tCursor !== null && tCursor !== undefined) ta.cursor = tCursor;
         const tpage = await call("t3_thread_list", ta);
-        if (!tpage || !Array.isArray(tpage.threads)) { complete = false; break; }
+        if (!tpage || !Array.isArray(tpage.threads)) {
+          if (gotValidPage) activeByProj = counts;
+          break;
+        }
+        gotValidPage = true;
         for (const th of tpage.threads) {
-          if (th && th.projectId) counts[th.projectId] = (counts[th.projectId] || 0) + 1;
+          if (!th || typeof th !== "object") continue;
+          if (th.id !== undefined && th.id !== null) {
+            if (seenTids.has(th.id)) continue;
+            seenTids.add(th.id);
+          }
+          if (th.projectId) counts[th.projectId] = (counts[th.projectId] || 0) + 1;
         }
         tCursor = tpage.nextCursor;
-        if (tCursor === null || tCursor === undefined || tSeen.has(tCursor)) break;
+        if (tCursor === null || tCursor === undefined || tSeen.has(tCursor)) { activeByProj = counts; break; }
         tSeen.add(tCursor);
       }
-      if (tCursor !== null && tCursor !== undefined && !tSeen.has(tCursor)) complete = false;
-      if (complete) activeByProj = counts;
+      if (activeByProj === null && gotValidPage) activeByProj = counts;
     } catch (e) {
       if (e instanceof Unauthorized) throw e;
-      if (e && (e.name === "TimeoutError" || e.name === "AbortError" || String(e.message || "").includes("deadline"))) {
+      if (e && (e.name === "TimeoutError" || e.name === "AbortError" || e.name === "TypeError" || String(e.message || "").includes("deadline"))) {
         activeByProj = counts;
       } else {
-        activeByProj = null;
+        activeByProj = gotValidPage ? counts : null;
       }
     }
   }
@@ -540,16 +656,27 @@ async function probe(token) {
       rows.push({ id: p.id, title: p.title || "", root: p.workspaceRoot || "", active: k });
     }
   } else {
+    let timedOut = false;
     for (const p of projects.slice(0, MAX_THREAD_PROJECTS)) {
-      if (remaining(1000) <= 0) break;
-      let t;
-      try {
-        t = await call("t3_thread_list", { projectId: p.id, statuses: ACTIVE, settled: false, limit: 1 });
-      } catch (e) {
-        if (e && (e.name === "TimeoutError" || e.name === "AbortError" || String(e.message || "").includes("deadline"))) break;
-        throw e;
+      let k = 0;
+      if (!timedOut) {
+        if (remaining(1000) <= 0) {
+          timedOut = true;
+        } else {
+          try {
+            const t = await call("t3_thread_list", { projectId: p.id, statuses: ACTIVE, settled: false, limit: 1 });
+            k = (t && typeof t === "object" ? Math.trunc(Number(t.total)) : 0) || 0;
+          } catch (e) {
+            if (e instanceof Unauthorized) throw e;
+            if (e && (e.name === "TimeoutError" || e.name === "AbortError" || e.name === "TypeError" || String(e.message || "").includes("deadline"))) {
+              timedOut = true;
+            } else {
+              k = 0;
+            }
+          }
+        }
       }
-      const k = Math.trunc(Number(t.total)) || 0; active += k;
+      active += k;
       rows.push({ id: p.id, title: p.title || "", root: p.workspaceRoot || "", active: k });
     }
   }
@@ -575,6 +702,7 @@ async function probe(token) {
     else {
       let msg = String((e && e.message) || e);
       if (token) msg = msg.split(token).join("[redacted]");
+      msg = msg.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
       out.t3 = "down"; out.error = msg.slice(0, 200);
     }
   }
@@ -585,44 +713,61 @@ async function probe(token) {
 # Pick an interpreter on the target. Exit 97 = no usable python3 (try node), 98 = neither.
 # Prefer direct system binaries ahead of mise/vite-plus shims; skip the extra `-c 1` probe
 # spawn on non-Darwin hosts where /usr/bin/python3 is never the macOS Xcode stub.
+# Use `case` so bare names use `command -v` only (never matching a ./python3 or ./node file/dir in $HOME).
 PY_LAUNCH = (
     'os=$(uname -s 2>/dev/null); '
     'for p in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do '
-    'if [ -x "$p" ] || command -v "$p" >/dev/null 2>&1; then '
-    'if [ "$os" != "Darwin" ] || "$p" -B -c 1 >/dev/null 2>&1; then '
-    'exec "$p" -B - %s; fi; fi; done; exit 97'
+    'case "$p" in /*) [ -f "$p" ] && [ -x "$p" ] || continue ;; '
+    '*) command -v "$p" >/dev/null 2>&1 || continue ;; esac; '
+    'if [ "$os" != "Darwin" ] || "$p" -B -c 1 </dev/null >/dev/null 2>&1; then '
+    'exec "$p" -B - %s; fi; done; exit 97'
 )
 JS_LAUNCH = (
     'for n in /usr/bin/node /opt/homebrew/bin/node /usr/local/bin/node node; do '
-    'if [ -x "$n" ] || command -v "$n" >/dev/null 2>&1; then exec "$n" - %s; fi; done; exit 98'
+    'case "$n" in /*) [ -f "$n" ] && [ -x "$n" ] || continue ;; '
+    '*) command -v "$n" >/dev/null 2>&1 || continue ;; esac; '
+    'exec "$n" - %s; done; exit 98'
 )
 
 
 def local_python():
     exe = sys.executable or ""
-    if os.path.basename(exe).startswith("python"):
+    if os.path.basename(exe).startswith("python") and os.access(exe, os.X_OK):
         return exe
-    cand = shutil.which("python3")
-    if cand and "/mise/shims/" in cand and os.access("/usr/bin/python3", os.X_OK):
-        return "/usr/bin/python3"
+    normal_dirs = []
+    shim_dirs = []
+    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not entry:
+            continue
+        norm = entry.rstrip(os.sep)
+        if norm.endswith("/mise/shims") or norm.endswith("/.vite-plus/bin"):
+            shim_dirs.append(entry)
+        else:
+            normal_dirs.append(entry)
+    cand = shutil.which("python3", path=os.pathsep.join(normal_dirs + shim_dirs))
     return cand or "/usr/bin/python3"
 
 
 def valid_ip(value):
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    if "%" in value or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value):
+        return False
     try:
-        ipaddress.ip_address(str(value or "").strip())
-        return True
+        ip = ipaddress.ip_address(value)
     except ValueError:
         return False
+    return getattr(ip, "scope_id", None) is None
 
 
 def valid_ssh_target(value):
-    s = str(value or "").strip()
-    if not s:
+    if not isinstance(value, str) or not value or value != value.strip():
         return False
-    if valid_ip(s):
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value):
+        return False
+    if valid_ip(value):
         return True
-    return bool(HOST_RE.fullmatch(s))
+    return bool(HOST_RE.fullmatch(value))
 
 
 def parse_ports(csv_str):
@@ -662,8 +807,12 @@ def tailnet():
     if backend_state and backend_state != "Running":
         return None, "tailscale is %s" % backend_state
 
-    self_node = data.get("Self") or {}
-    peers_map = data.get("Peer") or {}
+    self_node = data.get("Self")
+    if not isinstance(self_node, dict):
+        self_node = {}
+    peers_map = data.get("Peer")
+    if not isinstance(peers_map, dict):
+        peers_map = {}
     nodes, seen = [], set()
     for d in [self_node] + list(peers_map.values()):
         if not isinstance(d, dict) or not d:
@@ -718,22 +867,32 @@ def reachable_target(node):
     return targets[0]
 
 
+_SSH_CONNECT_HOST_RE = re.compile(r"connect to host\s+(\S+)\s+port\s+(\d+)\s*:", re.I)
+
+
 def _same_ip_transport_failure(target, next_target, msg):
     """True when target already timed out / was unreachable on port 22 to next_target IP."""
     if not target or not next_target or target == next_target or not valid_ip(next_target):
         return False
     low = (msg or "").lower()
-    if "port 22:" not in low:
-        return False
     if not any(k in low for k in ("connection timed out", "no route to host", "network is unreachable")):
         return False
-    if next_target in (msg or ""):
-        return True
+    m = _SSH_CONNECT_HOST_RE.search(msg or "")
+    if not m or m.group(2) != "22":
+        return False
+    connected_host = m.group(1).strip("[]")
+    next_ip = ipaddress.ip_address(str(next_target).strip())
+    if valid_ip(connected_host):
+        return ipaddress.ip_address(connected_host) == next_ip
     try:
-        addrs = {ai[4][0] for ai in socket.getaddrinfo(target, None)}
+        addrs = {
+            ipaddress.ip_address(ai[4][0])
+            for ai in socket.getaddrinfo(connected_host, None)
+            if valid_ip(ai[4][0])
+        }
     except OSError:
         return False
-    return next_target in addrs
+    return next_ip in addrs
 
 
 def run_probe(node, mint):
@@ -814,7 +973,7 @@ def collect(ports, mint, t3=True):
         if not node["online"]:
             return row
 
-        do_ports = bool(node["ip"] and ports)
+        do_ports = bool(valid_ip(node["ip"]) and ports)
         if not do_ports and not t3:
             return row
 
@@ -896,7 +1055,7 @@ def shell_command(env, project=None, envs_data=None):
             raise SystemExit(
                 "t3envs: no project %r on %s (see scripts/t3envs list --json)" % (project, env["name"])
             )
-        if "\x00" in root or "\n" in root or "\r" in root:
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in root):
             raise SystemExit("t3envs: refusing unsafe project workspace path")
     if env["self"]:
         if root:

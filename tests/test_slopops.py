@@ -49,14 +49,14 @@ PROVIDER_ENV_KEYS = (
 
 
 def _defer_shim_path(path_str):
-    """Move slow/XDG-sensitive shim directories (mise/shims, .vite-plus/*) to the tail of PATH."""
+    """Move slow/XDG-sensitive shim directories (mise/shims, .vite-plus/bin) to the tail of PATH."""
     normal = []
     deferred = []
     for entry in str(path_str or "").split(os.pathsep):
         if not entry:
             continue
         norm = entry.rstrip(os.sep)
-        if norm.endswith("/mise/shims") or "/.vite-plus/" in (norm + "/"):
+        if norm.endswith("/mise/shims") or norm.endswith("/.vite-plus/bin"):
             deferred.append(entry)
         else:
             normal.append(entry)
@@ -249,6 +249,55 @@ class TestEnvLoader(unittest.TestCase):
             loaded = self.run_loader(env)
             self.assertIsNone(loaded["VERCEL_TOKEN"])
 
+    def test_resolve_python_shim_bypass_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as td:
+            mise_dir = os.path.join(td, "mise", "shims")
+            vp_dir = os.path.join(td, ".vite-plus", "bin")
+            dir_trap = os.path.join(td, "dirtrap")
+            real_dir = os.path.join(td, "my real bin")
+            cwd_trap = os.path.join(td, "cwdtrap")
+            os.makedirs(os.path.join(dir_trap, "python3"), mode=0o755)
+            os.makedirs(cwd_trap, mode=0o755)
+            write_executable(os.path.join(mise_dir, "python3"), "#!/usr/bin/env bash\necho mise\n")
+            write_executable(os.path.join(vp_dir, "python3"), "#!/usr/bin/env bash\necho vp\n")
+            write_executable(os.path.join(real_dir, "python3"), "#!/usr/bin/env bash\necho real\n")
+            write_executable(os.path.join(cwd_trap, "python3"), "#!/usr/bin/env bash\necho cwd\n")
+
+            def probe_resolve(path_val):
+                env = make_clean_env(td, {"PATH": path_val})
+                script = (
+                    'set -euo pipefail\n'
+                    f'source "{SCRIPTS_DIR}/_env.sh"\n'
+                    'orig_path="${PATH:-}"\n'
+                    'slopops_resolve_python\n'
+                    'printf "%s\\n%s\\n" "$SLOPOPS_PYTHON" "$PATH"\n'
+                    '[[ "$orig_path" == "${PATH:-}" ]]\n'
+                )
+                r = subprocess.run(
+                    [resolve_real_bin("bash") or "/usr/bin/bash", "-c", script],
+                    cwd=cwd_trap,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.splitlines()[0]
+
+            # Trailing slashes on mise/shims & .vite-plus/bin, empty PATH component (::),
+            # directory-named python3, and spaces in real PATH dir all bypass shims safely.
+            path_full = f"::{mise_dir}/:{vp_dir}/:{dir_trap}:{real_dir}"
+            self.assertEqual(probe_resolve(path_full), os.path.join(real_dir, "python3"))
+
+            # When only a shim exists, fall back cleanly to the shim.
+            self.assertEqual(probe_resolve(f"{mise_dir}/"), os.path.join(mise_dir, "python3"))
+            self.assertEqual(probe_resolve(f"{vp_dir}"), os.path.join(vp_dir, "python3"))
+
+            # When python3 is completely absent (even empty PATH), resolves to "python3"
+            # safely under `set -u` without executing ./python3 in CWD.
+            self.assertEqual(probe_resolve(dir_trap), "python3")
+            self.assertEqual(probe_resolve(""), "python3")
+
 
 class TestHttpHelper(unittest.TestCase):
     def test_validate_base_url(self):
@@ -274,16 +323,30 @@ class TestHttpHelper(unittest.TestCase):
                 self.assertIsNone(data["auth"], "Authorization must be stripped on cross-origin redirect")
                 self.assertEqual(data["ua"], _http.USER_AGENT)
 
-        # Scheme downgrade https -> http blocked directly via SafeRedirectHandler.
+        # Scheme downgrade https -> http, non-http, userinfo, and Cookie/Proxy-Authorization stripping via SafeRedirectHandler.
         handler = _http.SafeRedirectHandler()
-        req = urllib.request.Request("https://example.com/a", headers={"Authorization": "Bearer dummy-tok"})
+        req = urllib.request.Request(
+            "https://example.com/a",
+            headers={
+                "Authorization": "Bearer dummy-tok",
+                "Proxy-Authorization": "Basic abc",
+                "Cookie": "sid=secret",
+            },
+        )
         with self.assertRaises(urllib.error.HTTPError) as ctx1:
             handler.redirect_request(req, None, 302, "Found", {}, "http://example.com/b")
         ctx1.exception.close()
-        # Non-http redirect blocked.
         with self.assertRaises(urllib.error.HTTPError) as ctx2:
             handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
         ctx2.exception.close()
+        with self.assertRaises(urllib.error.HTTPError) as ctx3:
+            handler.redirect_request(req, None, 302, "Found", {}, "https://u:p@example.com/b")
+        ctx3.exception.close()
+        cross_req = handler.redirect_request(req, None, 302, "Found", {}, "https://other.example/b")
+        lower_hdrs = {k.lower() for k in list(cross_req.headers) + list(cross_req.unredirected_hdrs)}
+        self.assertNotIn("authorization", lower_hdrs)
+        self.assertNotIn("proxy-authorization", lower_hdrs)
+        self.assertNotIn("cookie", lower_hdrs)
 
     def test_size_cap_and_token_redaction(self):
         with MockHttpServer(lambda req: (200, {}, {"pad": "x" * 2048})) as srv:
@@ -341,7 +404,7 @@ class TestHttpHelper(unittest.TestCase):
                 os.environ.update(old_env)
 
     def test_keepalive_connection_reuse_and_stale_reconnect(self):
-        # Verify HTTP/1.1 keep-alive reuses a single TCP connection across 25 requests.
+        # 1. Verify HTTP/1.1 keep-alive reuses a single TCP connection across 25 requests.
         accepted_conns = set()
 
         class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
@@ -378,6 +441,312 @@ class TestHttpHelper(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             th.join(timeout=3)
+
+        # 2. Stale keep-alive socket: GET retries once and succeeds; non-idempotent
+        #    POST/PUT/PATCH/DELETE NEVER blindly retry when dropped after receiving request.
+        state = {"drop_next": False, "seen": []}
+        state_lock = threading.Lock()
+
+        class DropOnceHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def _handle(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                if ln:
+                    self.rfile.read(ln)
+                with state_lock:
+                    state["seen"].append((self.command, self.path, self.client_address))
+                    should_drop = state["drop_next"]
+                    if should_drop:
+                        state["drop_next"] = False
+                if should_drop:
+                    # Abruptly drop keep-alive socket after reading request -> RemoteDisconnected.
+                    self.close_connection = True
+                    return
+                raw = json.dumps({"ok": True, "method": self.command}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_PATCH = _handle
+            do_DELETE = _handle
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropOnceHandler)
+        url2 = f"http://127.0.0.1:{srv2.server_address[1]}/item"
+        th2 = threading.Thread(target=srv2.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th2.start()
+        try:
+            _http._close_all_conns()
+            # Prime pooled connection.
+            d0, _ = _http.fetch_json(url2, method="GET", service="Test")
+            self.assertEqual(d0["method"], "GET")
+            # Next GET hits dropped pooled socket -> safely retries once on a fresh socket!
+            state["seen"].clear()
+            state["drop_next"] = True
+            d1, _ = _http.fetch_json(url2, method="GET", service="Test")
+            self.assertEqual(d1["method"], "GET")
+            self.assertEqual(len(state["seen"]), 2, "GET on stale keep-alive socket must retry once")
+            self.assertNotEqual(state["seen"][0][2], state["seen"][1][2])
+
+            # Non-idempotent mutations must NOT retry when dropped after sending on a pooled socket.
+            for mut in ("POST", "PUT", "PATCH", "DELETE"):
+                _http._close_all_conns()
+                _http.fetch_json(url2, method="GET", service="Test")  # prime pool
+                state["seen"].clear()
+                state["drop_next"] = True
+                with self.assertRaises(_http.HttpError):
+                    _http.fetch_json(url2, method=mut, body={"x": 1}, service="Test")
+                self.assertEqual(
+                    len(state["seen"]),
+                    1,
+                    f"{mut} must NEVER retry automatically on dropped keep-alive socket",
+                )
+                # Verify dropped socket was closed and not returned to pool.
+                with _http._POOL_LOCK:
+                    self.assertEqual(len(_http._CONN_POOL), 0)
+        finally:
+            _http._close_all_conns()
+            srv2.shutdown()
+            srv2.server_close()
+            th2.join(timeout=3)
+
+        # 3. Cross-host pool isolation, TLS context key isolation, no credential bleed,
+        #    and direct fetch_json redirect/size-cap hardening.
+        import ssl as _ssl
+        ctx_a = _ssl.create_default_context()
+        ctx_b = _ssl.create_default_context()
+        self.assertNotEqual(
+            _http._pool_key("https", "example.com", 443, ctx_a),
+            _http._pool_key("https", "example.com", 443, ctx_b),
+        )
+        self.assertNotEqual(
+            _http._pool_key("http", "example.com", 80, None),
+            _http._pool_key("https", "example.com", 80, ctx_a),
+        )
+
+        class IsolationHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def _handle(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(ln) if ln else b""
+                if self.path == "/redir-file":
+                    self.send_response(302)
+                    self.send_header("Location", "file:///etc/passwd")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/redir-userinfo":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://u:p@127.0.0.1:{self.server.server_address[1]}/echo")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/redir-bigbody":
+                    big = b"x" * 70000
+                    self.send_response(302)
+                    self.send_header("Location", "/echo")
+                    self.send_header("Content-Length", str(len(big)))
+                    self.end_headers()
+                    self.wfile.write(big)
+                    return
+                if self.path == "/redir-303":
+                    self.send_response(303)
+                    self.send_header("Location", "/echo")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                raw = json.dumps({
+                    "port": self.server.server_address[1],
+                    "method": self.command,
+                    "auth": self.headers.get("Authorization"),
+                    "ct": self.headers.get("Content-Type"),
+                    "bodyLen": len(body),
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = _handle
+            do_POST = _handle
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), IsolationHandler)
+        srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), IsolationHandler)
+        th_a = threading.Thread(target=srv_a.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th_b = threading.Thread(target=srv_b.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        th_a.start()
+        th_b.start()
+        try:
+            _http._close_all_conns()
+            url_a = f"http://127.0.0.1:{srv_a.server_address[1]}"
+            url_b = f"http://127.0.0.1:{srv_b.server_address[1]}"
+            da1, _ = _http.fetch_json(f"{url_a}/echo", token="secret-A", service="Test")
+            self.assertEqual(da1["auth"], "Bearer secret-A")
+            # Next unauthenticated call on SAME pooled socket and on OTHER host must NOT see secret-A.
+            da2, _ = _http.fetch_json(f"{url_a}/echo", token=None, service="Test")
+            self.assertIsNone(da2["auth"])
+            db1, _ = _http.fetch_json(f"{url_b}/echo", token=None, service="Test")
+            self.assertIsNone(db1["auth"])
+            self.assertEqual(db1["port"], srv_b.server_address[1])
+
+            # Direct fetch_json validation & redirect guards: invalid method, initial userinfo,
+            # multi-token Connection: keep-alive, close, file://, userinfo, oversized redirect body, POST->303->GET.
+            with self.assertRaises(_http.HttpError):
+                _http.fetch_json(f"{url_a}/echo", method="GET\r\nX:1", service="Test")
+            with self.assertRaises(_http.HttpError):
+                _http.fetch_json(f"http://u:p@127.0.0.1:{srv_a.server_address[1]}/echo", service="Test")
+            self.assertTrue(_http._header_has_close({"Connection": "keep-alive, Close"}))
+            self.assertFalse(_http._header_has_close({"Connection": "keep-alive"}))
+            with self.assertRaises(_http.HttpError):
+                _http.fetch_json(f"{url_a}/redir-file", service="Test")
+            with self.assertRaises(_http.HttpError):
+                _http.fetch_json(f"{url_a}/redir-userinfo", service="Test")
+            d_big, _ = _http.fetch_json(f"{url_a}/redir-bigbody", service="Test")
+            self.assertEqual(d_big["method"], "GET")
+            # Follow-up request after oversized redirect must still succeed cleanly (no poisoned socket!).
+            d_after, _ = _http.fetch_json(f"{url_a}/echo", service="Test")
+            self.assertEqual(d_after["method"], "GET")
+            # POST -> 303 converts to GET without body or Content-Type.
+            d_303, _ = _http.fetch_json(f"{url_a}/redir-303", method="POST", body={"k": 1}, service="Test")
+            self.assertEqual(d_303["method"], "GET")
+            self.assertIsNone(d_303["ct"])
+            self.assertEqual(d_303["bodyLen"], 0)
+
+            # Proactive peer-FIN detection in _acquire_conn evicts a closed idle TCP socket
+            # BEFORE sending POST, so POST succeeds cleanly on attempt 1.
+            _http._close_all_conns()
+            _http.fetch_json(f"{url_a}/echo", method="GET", service="Test")
+            with _http._POOL_LOCK:
+                key_a = _http._pool_key("http", "127.0.0.1", srv_a.server_address[1], None)
+                self.assertIn(key_a, _http._CONN_POOL)
+                pooled_conn = _http._CONN_POOL[key_a][0][0]
+            # Simulate server closing idle connection from client's perspective via local EOF socketpair.
+            sp_a, sp_b = socket.socketpair()
+            try:
+                old_sock = pooled_conn.sock
+                pooled_conn.sock = sp_a
+                sp_b.close()  # triggers immediate FIN/EOF on sp_a
+                if old_sock is not None:
+                    old_sock.close()
+                d_post_ok, _ = _http.fetch_json(f"{url_a}/echo", method="POST", body={"a": 1}, service="Test")
+                self.assertEqual(d_post_ok["method"], "POST")
+            finally:
+                sp_a.close()
+                sp_b.close()
+        finally:
+            _http._close_all_conns()
+            srv_a.shutdown()
+            srv_a.server_close()
+            srv_b.shutdown()
+            srv_b.server_close()
+            th_a.join(timeout=3)
+            th_b.join(timeout=3)
+
+    def test_cache_security_corrupt_fifo_symlink_and_concurrent_prune(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_env = dict(os.environ)
+            try:
+                os.environ["HOME"] = os.path.join(td, "h")
+                os.environ["XDG_CACHE_HOME"] = os.path.join(td, "cache")
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+                cdir = _http.get_cache_dir()
+                self.assertIsNotNone(cdir)
+
+                # Invalid prefix rejected cleanly (writes nothing outside cache dir).
+                _http.write_cache("../escape", {"a": 1}, {"x": 1})
+                self.assertIsNone(_http.read_cache("../escape", {"a": 1}, 60))
+                self.assertEqual(
+                    [n for n in os.listdir(os.path.dirname(cdir)) if n.startswith("escape-")],
+                    [],
+                )
+
+                # Symlink at cache entry is refused by O_NOFOLLOW.
+                outside = os.path.join(td, "outside.json")
+                with open(outside, "w", encoding="utf-8") as f:
+                    json.dump({"ts": time.time(), "value": {"pwn": True}}, f)
+                os.chmod(outside, 0o600)
+                sym_path = _http._cache_path("sym", {"k": 1})
+                os.symlink(outside, sym_path)
+                self.assertIsNone(_http.read_cache("sym", {"k": 1}, 60))
+
+                # FIFO at cache entry never hangs (O_NONBLOCK) and returns None.
+                fifo_path = _http._cache_path("fifo", {"k": 1})
+                os.mkfifo(fifo_path, 0o600)
+                self.assertIsNone(_http.read_cache("fifo", {"k": 1}, 60))
+
+                # Malformed/corrupt JSON, boolean/NaN/Infinity ts, non-dict JSON, and loose 0640 permissions return None.
+                for idx, content in enumerate((
+                    "{broken",
+                    "[1,2,3]",
+                    '{"ts":true,"value":1}',
+                    '{"ts":null,"value":1}',
+                    '{"ts":NaN,"value":1}',
+                    '{"ts":Infinity,"value":1}',
+                )):
+                    p = _http._cache_path(f"bad{idx}", {"k": 1})
+                    with open(p, "w", encoding="utf-8") as f:
+                        f.write(content)
+                    os.chmod(p, 0o600)
+                    self.assertIsNone(_http.read_cache(f"bad{idx}", {"k": 1}, 60))
+
+                loose_p = _http._cache_path("loose", {"k": 1})
+                with open(loose_p, "w", encoding="utf-8") as f:
+                    json.dump({"ts": time.time(), "value": {"ok": True}}, f)
+                os.chmod(loose_p, 0o640)
+                self.assertIsNone(_http.read_cache("loose", {"k": 1}, 60))
+
+                # Pruning refuses symlinked cache dir (with or without trailing slash) and leaves
+                # existing files inside the target dir + symlinks completely untouched.
+                sym_cdir = os.path.join(td, "sym-cdir")
+                os.symlink(cdir, sym_cdir)
+                _http._prune_cache_dir(sym_cdir, threshold=0, max_files=0, max_age_seconds=0)
+                _http._prune_cache_dir(sym_cdir + "/", threshold=0, max_files=0, max_age_seconds=0)
+                self.assertTrue(os.path.isfile(loose_p), "pruning via symlinked cdir must not delete target files")
+                self.assertTrue(os.path.islink(sym_path), "pruning must not unlink symlink entries")
+                self.assertTrue(os.path.isfile(outside))
+
+                # Trailing-slash symlinked XDG_RUNTIME_DIR is refused and falls back to XDG_CACHE_HOME.
+                os.environ["XDG_RUNTIME_DIR"] = sym_cdir + "/"
+                self.assertTrue(_http.get_cache_dir().startswith(os.environ["XDG_CACHE_HOME"]))
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+
+                # Concurrent write_cache + _prune_cache_dir across 8 threads must not crash on FileNotFoundError,
+                # must actually persist cache entries (non-vacuous), and every entry must have 0600 permissions.
+                def writer(worker_id):
+                    for n in range(15):
+                        _http.write_cache("conc", {"w": worker_id, "n": n}, {"v": n})
+                        if n % 3 == 0:
+                            _http._prune_cache_dir(cdir, threshold=8, max_files=16)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(writer, range(8)))
+
+                conc_files = [n for n in os.listdir(cdir) if n.startswith("conc-") and n.endswith(".json")]
+                self.assertGreater(len(conc_files), 0, "concurrent write_cache must produce surviving entries")
+                for name in conc_files:
+                    st = os.lstat(os.path.join(cdir, name))
+                    self.assertTrue(stat.S_ISREG(st.st_mode))
+                    self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+                self.assertTrue(os.path.islink(sym_path))
+                self.assertTrue(os.path.isfile(outside))
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
 
 
 class TestVercelScript(unittest.TestCase):
@@ -983,6 +1352,14 @@ print(json.dumps({
             d_stopped = json.loads(subprocess.run(["bash", f"{SCRIPTS_DIR}/status.sh", "--org", "acme", "--no-cache"], env=env, capture_output=True, text=True).stdout)
             self.assertEqual(d_stopped["offlinePeers"], 0)
 
+            # Malformed Self/Peer types in tailscale JSON degrade cleanly without crashing.
+            write_executable(os.path.join(stub_bin, "tailscale"), '#!/usr/bin/env bash\necho \'{"BackendState":"Running","Self":[],"Peer":"bad"}\'\n')
+            r_mal_ts = subprocess.run(["bash", f"{SCRIPTS_DIR}/status.sh", "--org", "acme", "--no-cache"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_mal_ts.returncode, 0, r_mal_ts.stderr)
+            d_mal_ts = json.loads(r_mal_ts.stdout)
+            self.assertEqual(d_mal_ts["fleetPeers"], 0)
+            self.assertEqual(d_mal_ts["offlinePeers"], 0)
+
         # Upstream HTTP 500 surfaces errors.vercel & errors.sentry (no false-green).
         with MockHttpServer(lambda req: (500, {}, {"error": "down"})) as srv500, tempfile.TemporaryDirectory() as td:
             env500 = make_clean_env(td, {"VERCEL_TOKEN": "tok-v", "VERCEL_API_URL": srv500.url, "SENTRY_TOKEN": "tok-s", "SENTRY_ORG": "acme", "SENTRY_URL": srv500.url})
@@ -1011,8 +1388,16 @@ print(json.dumps({
             self.assertEqual(t3m.parse_ports("22, 5900, 0, 65536, -1, ², abc, 22"), [22, 5900])
             self.assertFalse(t3m.valid_ssh_target("-oProxyCommand=evil"))
             self.assertFalse(t3m.valid_ssh_target("user@host"))
+            self.assertFalse(t3m.valid_ip("fe80::1%$(id)"))
+            self.assertFalse(t3m.valid_ssh_target("fe80::1%$(id)"))
+            self.assertFalse(t3m.valid_ssh_target("fe80::1%;evil\n"))
+            self.assertFalse(t3m.valid_ip(" 100.64.0.1 "))
+            self.assertFalse(t3m.valid_ssh_target("\npeerhost\n"))
             self.assertTrue(t3m.valid_ssh_target("devbox.tail.ts.net"))
             self.assertTrue(t3m.valid_ssh_target("100.64.0.9"))
+            self.assertTrue(t3m.valid_ip("fd7a::1"))
+            with self.assertRaises(SystemExit):
+                t3m.shell_command({"self": False, "name": "box", "ip": "100.64.0.5", "sshTarget": "100.64.0.5", "projects": [{"id": "p1", "title": "app", "root": "/srv/bad\x1bpath"}]}, "app")
             self.assertEqual(t3m._format_terminal_argv("foot", ["ssh", "x"]), ["foot", "--", "ssh", "x"])
             self.assertEqual(t3m._format_terminal_argv("/usr/bin/footclient", ["ssh", "x"]), ["/usr/bin/footclient", "--", "ssh", "x"])
             self.assertEqual(t3m._format_terminal_argv("xdg-terminal-exec", ["ssh", "x"]), ["xdg-terminal-exec", "ssh", "x"])
@@ -1513,6 +1898,167 @@ sys.exit(255)
                         ds_to = json.loads(rs_to.stdout.strip().splitlines()[-1])
                         self.assertEqual(ds_to["t3"], "ok", ds_to)
                         self.assertEqual(len(timeout_calls), 1, f"expected 1 timed-out batched call without N-project storm, got {timeout_calls}")
+
+                # 4. PY_LAUNCH / JS_LAUNCH CWD hijack immunity (executable ./python3 or ./node dir/file in $HOME).
+                cwd_hijack = os.path.join(td, "cwd-hijack")
+                os.makedirs(os.path.join(cwd_hijack, "python3"), mode=0o755)
+                write_executable(os.path.join(cwd_hijack, "node"), "#!/usr/bin/env bash\necho HIJACKED\nexit 0\n")
+                empty_bin = os.path.join(td, "empty-launch-bin")
+                os.makedirs(empty_bin, exist_ok=True)
+                sh_bin = resolve_real_bin("sh") or "/bin/sh"
+                py_launch_no_sys = (
+                    t3m.PY_LAUNCH
+                    .replace("/usr/bin/python3", "/nonexistent/py1")
+                    .replace("/opt/homebrew/bin/python3", "/nonexistent/py2")
+                    .replace("/usr/local/bin/python3", "/nonexistent/py3")
+                ) % "0"
+                js_launch_no_sys = (
+                    t3m.JS_LAUNCH
+                    .replace("/usr/bin/node", "/nonexistent/node1")
+                    .replace("/opt/homebrew/bin/node", "/nonexistent/node2")
+                    .replace("/usr/local/bin/node", "/nonexistent/node3")
+                ) % "0"
+                r_py_cwd = subprocess.run([sh_bin, "-c", py_launch_no_sys], cwd=cwd_hijack, env={"PATH": empty_bin}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(r_py_cwd.returncode, 97, r_py_cwd.stdout + r_py_cwd.stderr)
+                r_js_cwd = subprocess.run([sh_bin, "-c", js_launch_no_sys], cwd=cwd_hijack, env={"PATH": empty_bin}, capture_output=True, text=True, timeout=5)
+                self.assertEqual(r_js_cwd.returncode, 98, r_js_cwd.stdout + r_js_cwd.stderr)
+                self.assertNotIn("HIJACKED", r_js_cwd.stdout)
+
+                # 5. _same_ip_transport_failure: reject IP prefix false-match (100.64.0.1 vs .10)
+                #    and ~/.ssh/config LAN IP mismatch even when hostname resolves to next_target.
+                self.assertFalse(t3m._same_ip_transport_failure(
+                    "peerhost", "100.64.0.1", "ssh: connect to host 100.64.0.10 port 22: Connection timed out"
+                ))
+                self.assertFalse(t3m._same_ip_transport_failure(
+                    "localhost", "127.0.0.1", "ssh: connect to host 192.0.2.50 port 22: Connection timed out"
+                ))
+                self.assertTrue(t3m._same_ip_transport_failure(
+                    "peerhost", "fd7a:0::1", "ssh: connect to host [fd7a::1] port 22: No route to host"
+                ))
+
+                # 6. MCP resilience in BOTH PROBE and PROBE_JS:
+                #    - MAX_PAGES cap on allProjects:true keeps batched counts (NO 60-call storm!) & dedups thread IDs
+                #    - Legacy unsupported allProjects:true falls back cleanly, tolerating per-project errors & bad total
+                #    - Noisy SSE lines (empty/malformed/primitive data:), empty {} structuredContent, non-dict projects
+                #    - FIFO at t3-mcp-token does not hang read_token
+                res_calls = []
+
+                def resilient_mcp_handler(req):
+                    body = json.loads(req["body"] or "{}")
+                    method = body.get("method")
+                    rid = body.get("id")
+                    mode = resilient_mode["mode"]
+                    if method == "initialize":
+                        sse = (
+                            "data:\n"
+                            "data: not-valid-json\n"
+                            "data: 123\n"
+                            f'data: {json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})}\n\n'
+                        )
+                        return 200, {"mcp-session-id": "sess-res", "content-type": "text/event-stream"}, sse
+                    if method == "notifications/initialized":
+                        return 202, {}, b""
+                    params = body.get("params") or {}
+                    name = params.get("name")
+                    args = params.get("arguments") or {}
+                    if name == "t3_environment_read":
+                        return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": {}}}
+                    if name == "t3_project_list":
+                        res = {
+                            "projects": [
+                                "not-a-dict",
+                                {"title": "missing-id"},
+                                {"id": "p1", "title": "alpha", "workspaceRoot": "/tmp/a"},
+                                {"id": "p2", "title": "beta", "workspaceRoot": "/tmp/b"},
+                            ],
+                            "nextCursor": None,
+                        }
+                        return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": res}}
+                    res_calls.append(args)
+                    if mode == "max_pages":
+                        cur = int(args.get("cursor") or 0)
+                        # Always return a nextCursor and repeat thread id "t-dup" across pages.
+                        return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": {
+                            "threads": [
+                                {"id": "t-dup", "projectId": "p1"},
+                                {"id": f"t-{cur}", "projectId": "p2"},
+                            ],
+                            "nextCursor": str(cur + 1),
+                        }}}
+                    # legacy_fallback mode: reject allProjects, succeed on p1 with bad total, error on p2
+                    if args.get("allProjects"):
+                        return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"text": "unknown arg allProjects"}]}}
+                    if args.get("projectId") == "p1":
+                        return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"structuredContent": {"total": "not-a-number"}}}
+                    return 200, {}, {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"text": "project gone"}]}}
+
+                resilient_mode = {"mode": "max_pages"}
+                with MockHttpServer(resilient_mcp_handler) as res_srv:
+                    t3_res = os.path.join(td, "t3home-res")
+                    os.makedirs(os.path.join(t3_res, "userdata"), exist_ok=True)
+                    with open(os.path.join(t3_res, "userdata", "server-runtime.json"), "w", encoding="utf-8") as f:
+                        json.dump({"origin": res_srv.url}, f)
+                    with open(tok_file, "w", encoding="utf-8") as f:
+                        f.write("minted-valid-token\n")
+                    os.chmod(tok_file, 0o600)
+                    env_res = dict(env, T3CODE_HOME=t3_res)
+
+                    runners = [([sys.executable, "-B", "-", "0"], t3m.PROBE)]
+                    if node_bin:
+                        runners.append(([node_bin, "-", "0"], t3m.PROBE_JS))
+
+                    resilient_mode["mode"] = "max_pages"
+                    for runner_cmd, probe_src in runners:
+                        res_calls.clear()
+                        rr = subprocess.run(runner_cmd, input=probe_src, env=env_res, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(rr.returncode, 0, rr.stderr)
+                        dr = json.loads(rr.stdout.strip().splitlines()[-1])
+                        self.assertEqual(dr["t3"], "ok", dr)
+                        self.assertEqual(dr["projectCount"], 2)
+                        # Exactly 5 MAX_PAGES calls, ZERO per-project fallback calls; t-dup counted once (1 + 5 = 6).
+                        self.assertEqual(len(res_calls), 5, f"expected 5 MAX_PAGES batch calls without fallback storm, got {len(res_calls)}")
+                        self.assertTrue(all(c.get("allProjects") for c in res_calls))
+                        self.assertEqual(dr["active"], 6)
+
+                    resilient_mode["mode"] = "legacy_fallback"
+                    for runner_cmd, probe_src in runners:
+                        res_calls.clear()
+                        rr = subprocess.run(runner_cmd, input=probe_src, env=env_res, capture_output=True, text=True, timeout=15)
+                        self.assertEqual(rr.returncode, 0, rr.stderr)
+                        dr = json.loads(rr.stdout.strip().splitlines()[-1])
+                        self.assertEqual(dr["t3"], "ok", dr)
+                        self.assertEqual(dr["projectCount"], 2)
+                        self.assertEqual(len(dr["projects"]), 2)
+                        self.assertEqual(dr["active"], 0)
+                        self.assertEqual(len(res_calls), 3)  # 1 failed allProjects + 2 per-project calls
+
+                    # FIFO at t3-mcp-token must not hang read_token in PROBE or PROBE_JS.
+                    fifo_cfg = os.path.join(td, "xdg-fifo-tok")
+                    os.makedirs(os.path.join(fifo_cfg, "slopops"), mode=0o700, exist_ok=True)
+                    os.mkfifo(os.path.join(fifo_cfg, "slopops", "t3-mcp-token"), 0o600)
+                    env_fifo = dict(env_res, XDG_CONFIG_HOME=fifo_cfg)
+                    for runner_cmd, probe_src in runners:
+                        rf = subprocess.run(runner_cmd, input=probe_src, env=env_fifo, capture_output=True, text=True, timeout=5)
+                        self.assertEqual(rf.returncode, 0, rf.stderr)
+                        df = json.loads(rf.stdout.strip().splitlines()[-1])
+                        self.assertEqual(df["t3"], "auth", df)
+
+                    # Embedded CR/LF/NUL in t3-mcp-token must be rejected (t3: "auth") and NEVER leaked in error JSON.
+                    badtok_cfg = os.path.join(td, "xdg-badtok")
+                    os.makedirs(os.path.join(badtok_cfg, "slopops"), mode=0o700, exist_ok=True)
+                    badtok_file = os.path.join(badtok_cfg, "slopops", "t3-mcp-token")
+                    env_badtok = dict(env_res, XDG_CONFIG_HOME=badtok_cfg)
+                    for bad_val in ("secretpart1\nsecretpart2", "secretpart1\rsecretpart2", "secretpart1\x00secretpart2"):
+                        with open(badtok_file, "w", encoding="utf-8") as f:
+                            f.write(bad_val)
+                        os.chmod(badtok_file, 0o600)
+                        for runner_cmd, probe_src in runners:
+                            rbt = subprocess.run(runner_cmd, input=probe_src, env=env_badtok, capture_output=True, text=True, timeout=5)
+                            self.assertEqual(rbt.returncode, 0, rbt.stderr)
+                            self.assertNotIn("secretpart1", rbt.stdout + rbt.stderr)
+                            self.assertNotIn("secretpart2", rbt.stdout + rbt.stderr)
+                            dbt = json.loads(rbt.stdout.strip().splitlines()[-1])
+                            self.assertEqual(dbt["t3"], "auth", dbt)
 
 
 class TestInstallUninstall(unittest.TestCase):

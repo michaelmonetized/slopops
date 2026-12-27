@@ -88,8 +88,9 @@ Panel {
     ensureVisited(tabIndex)
     var item = activeTabItem()
     if (item && item.refresh) item.refresh(true)
-    var skipV = (tabIndex === 1)
-    var skipS = (tabIndex === 2)
+    var hasBadge = !!(root.badge && root.badge.creds)
+    var skipV = hasBadge && item !== null && (tabIndex === 1)
+    var skipS = hasBadge && item !== null && (tabIndex === 2)
     poll(true, skipV, skipS)
   }
 
@@ -187,10 +188,16 @@ Panel {
   function poll(noCache, skipVercel, skipSentry) {
     if (!noCache && Date.now() < root.badgeBackoffUntilMs) return
     if (badgeProc.running) {
-      root.pollPending = true
-      root.pendingNoCache = root.pendingNoCache || !!noCache
-      root.pendingSkipVercel = root.pendingSkipVercel || !!skipVercel
-      root.pendingSkipSentry = root.pendingSkipSentry || !!skipSentry
+      if (!root.pollPending) {
+        root.pollPending = true
+        root.pendingNoCache = !!noCache
+        root.pendingSkipVercel = !!skipVercel
+        root.pendingSkipSentry = !!skipSentry
+      } else {
+        root.pendingNoCache = root.pendingNoCache || !!noCache
+        root.pendingSkipVercel = root.pendingSkipVercel && !!skipVercel
+        root.pendingSkipSentry = root.pendingSkipSentry && !!skipSentry
+      }
       return
     }
     var cmd = ["bash", scriptDir + "status.sh"]
@@ -447,13 +454,12 @@ Panel {
     interval: 250
     repeat: false
     onTriggered: {
-      var skipV = root.opened && root.tabIndex === 1
-      var skipS = root.opened && root.tabIndex === 2
+      var item = root.opened ? root.activeTabItem() : null
+      var hasBadge = !!(root.badge && root.badge.creds)
+      var skipV = hasBadge && item !== null && root.tabIndex === 1
+      var skipS = hasBadge && item !== null && root.tabIndex === 2
       root.poll(true, skipV, skipS)
-      if (root.opened) {
-        var item = root.activeTabItem()
-        if (item && item.refresh) item.refresh(true)
-      }
+      if (item && item.refresh) item.refresh(true)
     }
   }
 
@@ -464,8 +470,10 @@ Panel {
     repeat: true
     triggeredOnStart: false
     onTriggered: {
-      var skipV = root.opened && root.tabIndex === 1
-      var skipS = root.opened && root.tabIndex === 2
+      var item = root.opened ? root.activeTabItem() : null
+      var hasBadge = !!(root.badge && root.badge.creds)
+      var skipV = hasBadge && item !== null && root.tabIndex === 1
+      var skipS = hasBadge && item !== null && root.tabIndex === 2
       root.poll(false, skipV, skipS)
     }
   }

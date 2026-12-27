@@ -416,9 +416,13 @@ def check_fleet():
     if backend_state and backend_state != "Running":
         return {"offlinePeers": 0, "fleetPeers": 0}
 
-    self_node = data.get("Self") or {}
+    self_node = data.get("Self")
+    if not isinstance(self_node, dict):
+        self_node = {}
     self_id = self_node.get("ID")
-    peers_map = data.get("Peer") or {}
+    peers_map = data.get("Peer")
+    if not isinstance(peers_map, dict):
+        peers_map = {}
     seen = set()
     fleet_peers = 0
     offline = 0

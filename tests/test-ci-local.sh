@@ -80,14 +80,20 @@ resolve_bin() {
   local d found="" fallback=""
   IFS=':' read -r -a _dirs <<< "${PATH:-}"
   for d in "${_dirs[@]}"; do
-    [[ -n "$d" && -x "$d/$name" && ! -d "$d/$name" ]] || continue
-    case "$d" in
+    [[ -n "$d" ]] || continue
+    local d_norm="$d"
+    while [[ "$d_norm" != "/" && "$d_norm" == */ ]]; do
+      d_norm="${d_norm%/}"
+    done
+    local cand="${d_norm%/}/$name"
+    [[ -f "$cand" && -x "$cand" ]] || continue
+    case "$d_norm" in
       */mise/shims|*/.vite-plus/bin)
-        [[ -z "$fallback" ]] && fallback="$d/$name"
+        [[ -z "$fallback" ]] && fallback="$cand"
         continue
         ;;
     esac
-    found="$d/$name"
+    found="$cand"
     break
   done
   if [[ -n "$found" ]]; then
@@ -482,7 +488,16 @@ git_clean "$FX_REPO" rm -q -f node_modules/.gitleaksignore
 rm -rf -- "$FX_REPO/node_modules"
 assert_rc 1 "tracked node_modules/.gitleaksignore caught via git ls-files"
 assert_match "Unexpected tracked gitleaks override file" "tracked pruned override msg"
-pass "missing gitleaks, minimal PATH, non-strict skip, and override preflight (root/broken/nested/tracked-node_modules)"
+
+# Staged-and-deleted .gitleaksignore (present in git index only, absent from working tree).
+printf 'fake:fp:1\n' > "$FX_REPO/.gitleaksignore"
+git_clean "$FX_REPO" add -f .gitleaksignore
+rm -f -- "$FX_REPO/.gitleaksignore"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" rm -q -f --cached .gitleaksignore
+assert_rc 1 "staged-only .gitleaksignore caught via git ls-files"
+assert_match "Unexpected tracked gitleaks override file" "staged-only override msg"
+pass "missing gitleaks, minimal PATH, non-strict skip, and override preflight (root/broken/nested/tracked/staged)"
 }
 
 # 3. Missing git with .git present fails closed; non-git dir nested in parent git stays non-git
@@ -873,6 +888,94 @@ assert_match "refusing non-regular file" "nongit FIFO msg"
 pass "dual-dir_fd O_NOFOLLOW symlink escape, broken symlink, linkdir, and O_NONBLOCK FIFO rejection (non-git)"
 }
 
+# 10. Multi-class parallel unittest worker exit-code propagation, subTest failure,
+#     import-error fallback, zero-test fail-closed, and zero PYTHONPATH leakage.
+group_10() {
+make_fixture_case "parallel-unittest" 1 1 1
+rm -f -- "$FX_REPO/tests/test-ci-local.sh"
+git_clean "$FX_REPO" rm -q tests/test-ci-local.sh
+
+cat > "$FX_REPO/tests/test_smoke.py" <<'EOF'
+import os
+import subprocess
+import sys
+import unittest
+
+class AlphaPass(unittest.TestCase):
+    def test_no_pythonpath_leak(self):
+        self.assertNotIn("PYTHONPATH", os.environ)
+        out = subprocess.check_output(
+            [sys.executable, "-B", "-c", "import os; print(os.environ.get('PYTHONPATH', ''))"],
+            text=True,
+        ).strip()
+        self.assertEqual(out, "")
+
+class BetaPass(unittest.TestCase):
+    def test_beta(self):
+        self.assertEqual(1 + 1, 2)
+EOF
+cat > "$FX_REPO/tests/test_extra.py" <<'EOF'
+import unittest
+
+class GammaPass(unittest.TestCase):
+    def test_gamma(self):
+        self.assertTrue(True)
+EOF
+git_clean "$FX_REPO" add -A
+git_clean "$FX_REPO" commit -q -m "add multi-class unittest suite"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "multi-class parallel unittest suite passes without PYTHONPATH leak"
+
+# Worker assertion failure MUST fail Stage 7.
+cat > "$FX_REPO/tests/test_extra.py" <<'EOF'
+import unittest
+
+class GammaFail(unittest.TestCase):
+    def test_boom(self):
+        self.assertEqual(1, 2)
+EOF
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --skip-gitleaks
+assert_rc 1 "failing parallel unittest worker propagates non-zero exit"
+assert_match "unittest worker failed: test_extra\\.GammaFail" "failing worker message"
+
+# Failing subTest inside one worker MUST fail Stage 7.
+cat > "$FX_REPO/tests/test_extra.py" <<'EOF'
+import unittest
+
+class GammaSubtest(unittest.TestCase):
+    def test_subtests(self):
+        for i in (1, 2, 3):
+            with self.subTest(i=i):
+                self.assertNotEqual(i, 2)
+EOF
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --skip-gitleaks
+assert_rc 1 "failing subTest inside parallel worker propagates non-zero exit"
+assert_match "unittest worker failed: test_extra\\.GammaSubtest" "failing subTest message"
+
+# Import error (_FailedTest) in one module MUST fail Stage 7 via fallback.
+cat > "$FX_REPO/tests/test_extra.py" <<'EOF'
+import nonexistent_module_slopops_ci_test
+EOF
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --skip-gitleaks
+assert_rc 1 "import error in multi-file unittest suite fails closed"
+assert_match "ModuleNotFoundError|nonexistent_module_slopops_ci_test" "import error message"
+
+# Zero runnable tests (empty TestCase) MUST fail closed (testsRun == 0).
+rm -f -- "$FX_REPO/tests/test_extra.py"
+cat > "$FX_REPO/tests/test_smoke.py" <<'EOF'
+import unittest
+
+class Empty(unittest.TestCase):
+    pass
+EOF
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --skip-gitleaks
+assert_rc 1 "zero-test unittest suite fails closed"
+assert_match "Ran 0 tests" "zero-test output"
+
+pass "multi-class parallel unittest worker failure, subTest failure, import error, zero-test fail-closed, and zero PYTHONPATH leak"
+}
+
 # Run independent balanced groups with bounded parallelism (default min(nproc, 6), max 8)
 # so CPU/RAM stay bounded while cutting wall time; group 9 runs last as a barrier
 # to verify zero leaked /tmp/so-u.* directories across all groups.
@@ -893,36 +996,38 @@ elif (( MAX_JOBS > 8 )); then
 fi
 
 declare -a GROUP_PIDS=()
-declare -a GROUP_FUNCS=(group_1 group_2 group_3 group_4 group_5 group_6a group_6b group_7 group_8a group_8b)
+declare -a GROUP_FUNCS=(group_1 group_2 group_3 group_4 group_5 group_6a group_6b group_7 group_8a group_8b group_10)
 if (( MAX_JOBS == 1 )); then
   for gfn in "${GROUP_FUNCS[@]}"; do
     "$gfn"
   done
 else
   running=0
+  failed_group=0
   for idx in "${!GROUP_FUNCS[@]}"; do
     gfn="${GROUP_FUNCS[$idx]}"
+    rm -f -- "$TEST_ROOT/${gfn}.ok"
     (
       set -euo pipefail
       "$gfn"
+      printf 'ok\n' > "$TEST_ROOT/${gfn}.ok"
     ) > "$TEST_ROOT/${gfn}.log" 2>&1 &
     GROUP_PIDS[$idx]=$!
     running=$((running + 1))
     if (( running >= MAX_JOBS )); then
-      wait -n || true
+      wait -n || failed_group=1
       running=$((running - 1))
     fi
   done
 
-  failed_group=0
   for idx in "${!GROUP_FUNCS[@]}"; do
     gfn="${GROUP_FUNCS[$idx]}"
     rc=0
-    wait "${GROUP_PIDS[$idx]}" || rc=$?
+    wait "${GROUP_PIDS[$idx]}" 2>/dev/null || rc=$?
     if [[ -f "$TEST_ROOT/${gfn}.log" ]]; then
       cat "$TEST_ROOT/${gfn}.log"
     fi
-    if (( rc != 0 )); then
+    if [[ ! -f "$TEST_ROOT/${gfn}.ok" ]] || (( rc != 0 && rc != 127 )); then
       failed_group=1
     else
       PASS_COUNT=$((PASS_COUNT + 1))
