@@ -4,24 +4,57 @@
 # Omarchy plugin manifest, Qt6 QML syntax, unittest (including Node and headless
 # Quickshell when available), offline R2 CI self-test, and fail-closed O_NOFOLLOW
 # gitleaks checks.
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
+# options BEFORE enabling strict mode or invoking builtins/binaries so callers
+# cannot shadow set, unset, builtin, command, compgen, read, shopt, export,
+# env, find, bash, git, python3, or gitleaks — even under simultaneous
+# shadowing, TMOUT, hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
+POSIXLY_CORRECT=1
+unset -f -- unset builtin command compgen read set true : shopt export 2>/dev/null || :
+set +o posix +o errexit +o nounset +o pipefail +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT BASH_XTRACEFD PS4 GLOBIGNORE FUNCNEST
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug cdable_vars compat31 compat32 compat40 compat41 compat42 compat43 compat44 2>/dev/null || builtin true
+while IFS= builtin read -r _fleet_ci_fn; do
+  if [[ -n "$_fleet_ci_fn" ]]; then
+    builtin unset -f -- "$_fleet_ci_fn"
+  fi
+done < <(builtin compgen -A function || builtin true)
+builtin unset -v -- _fleet_ci_fn
+IFS=$' \t\n'
+builtin set -euo pipefail
+_fleet_ci_env_bin="env"
+if [[ -f /usr/bin/env && -x /usr/bin/env ]]; then
+  _fleet_ci_env_bin="/usr/bin/env"
+elif [[ -f /bin/env && -x /bin/env ]]; then
+  _fleet_ci_env_bin="/bin/env"
+fi
+while IFS= builtin read -r -d '' _fleet_ci_env || [[ -n "$_fleet_ci_env" ]]; do
+  if [[ "${_fleet_ci_env%%=*}" == BASH_FUNC_* ]]; then
+    builtin printf 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_fleet_ci_env%%=*}" >&2
+    builtin exit 1
+  fi
+done < <("$_fleet_ci_env_bin" -0)
+builtin wait "$!"
+builtin unset -v -- _fleet_ci_env _fleet_ci_env_bin
 
-unset CDPATH BASH_ENV ENV \
+builtin unset -v -- CDPATH BASH_ENV ENV \
+  SHELLCHECK_OPTS NODE_OPTIONS NODE_PATH EXECIGNORE \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
   HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, and non-CI SLOPOPS_*
 # overrides so syntax checks, tests, and secret scans never inherit host state.
 for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}"; do
-  unset "$_ci_var"
+  builtin unset -v -- "$_ci_var"
 done
 for _ci_var in "${!SLOPOPS_@}"; do
   case "$_ci_var" in
     SLOPOPS_CI_*|SLOPOPS_REQUIRE_*|SLOPOPS_SHELLCHECK_STRICT) ;;
-    *) unset "$_ci_var" ;;
+    *) builtin unset -v -- "$_ci_var" ;;
   esac
 done
-unset _ci_var
+builtin unset -v -- _ci_var
 
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -127,7 +160,7 @@ bootstrap_path() {
   local -a deferred_shims=()
   IFS=':' read -r -a old_entries <<< "${PATH:-}"
   for entry in "${old_entries[@]}"; do
-    [[ -n "$entry" ]] || continue
+    [[ "$entry" == /* && "$entry" != *$'\n'* && "$entry" != *$'\r'* ]] || continue
     local entry_norm="$entry"
     while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
       entry_norm="${entry_norm%/}"
@@ -531,7 +564,7 @@ REPO_DIR="${_ci_boot_lines[1]#=}"
 tmp_canon="${_ci_boot_lines[2]#=}"
 cache_canon="${_ci_boot_lines[3]#=}"
 SYS_TMP_CANON="${_ci_boot_lines[4]#=}"
-unset bootstrap_out _ci_boot_lines
+builtin unset -v -- bootstrap_out _ci_boot_lines
 
 export _SLOPOPS_CI_ACTIVE_REPO="$REPO_DIR"
 
@@ -1018,7 +1051,7 @@ find_qt6_qmllint() {
     fi
   done
   for fixed in /usr/lib/qt6/bin/qmllint /usr/lib64/qt6/bin/qmllint; do
-    if [[ -x "$fixed" ]]; then
+    if [[ -f "$fixed" && -x "$fixed" ]]; then
       candidates+=("$fixed")
     fi
   done
@@ -1027,7 +1060,7 @@ find_qt6_qmllint() {
   fi
 
   for cand in "${candidates[@]}"; do
-    [[ -x "$cand" ]] || continue
+    [[ -f "$cand" && -x "$cand" ]] || continue
     ver="$("$cand" --version 2>&1 || true)"
     if [[ "$ver" =~ qmllint[[:space:]]+([6-9]|[1-9][0-9]+)\. ]]; then
       printf '%s\n' "$cand"
@@ -1122,7 +1155,25 @@ mapfile -d '' py_files < "$TMP_WORK/python.lst"
 
 check_python_syntax() {
   printf 'py_compile (%d files): %s\n' "${#py_files[@]}" "${py_files[*]}"
-  PYTHONPYCACHEPREFIX="$PYCACHE_DIR" python3 -B -m py_compile "${py_files[@]}"
+  python3 -I -B - "$PYCACHE_DIR" "${py_files[@]}" <<'PY'
+import os
+import py_compile
+import sys
+
+if len(sys.argv) < 3 or not sys.argv[1] or not os.path.isabs(sys.argv[1]):
+    sys.stderr.write("ERROR [ci-local]: invalid pycache prefix or empty python file list\n")
+    sys.exit(1)
+sys.pycache_prefix = sys.argv[1]
+for path in sys.argv[2:]:
+    try:
+        py_compile.compile(path, doraise=True)
+    except py_compile.PyCompileError as exc:
+        sys.stderr.write(f"{exc.msg}\n")
+        sys.exit(1)
+    except OSError as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
+PY
 }
 run_stage "python3 py_compile (${#py_files[@]} files)" check_python_syntax
 
@@ -1192,7 +1243,7 @@ if (( _has_py_tests == 0 )); then
   [[ -n "$(find tests -maxdepth 3 -type f -name 'test_*.py' -print -quit)" ]] \
     || die "No tests/test_*.py suite found in $REPO_DIR"
 fi
-unset _has_py_tests _pf
+builtin unset -v -- _has_py_tests _pf
 
 run_req_node="$REQ_NODE"
 if (( run_req_node == 0 )) && command -v node >/dev/null 2>&1; then
@@ -1235,7 +1286,7 @@ run_unittests() {
     PYTHONDONTWRITEBYTECODE=1 \
     SLOPOPS_REQUIRE_NODE="$run_req_node" \
     SLOPOPS_REQUIRE_QUICKSHELL="$run_req_quickshell" \
-    python3 -B - <<'PY'
+    python3 -I -B - <<'PY'
 import concurrent.futures
 import os
 import subprocess
@@ -1278,7 +1329,7 @@ worker_code = (
 
 def run_cls(qual):
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", worker_code, tests_dir, qual],
+        [sys.executable, "-I", "-B", "-c", worker_code, tests_dir, qual],
         capture_output=True,
         text=True,
     )

@@ -115,6 +115,7 @@ REAL_BASH="$(resolve_bin bash)"
 REAL_PYTHON3="$(resolve_bin python3)"
 REAL_GIT="$(resolve_bin git)"
 REAL_GITLEAKS="$(resolve_bin gitleaks)"
+REAL_PRINTF="$(resolve_bin printf)"
 
 # Pick a disk-backed scratch parent disjoint from $ROOT (never /tmp tmpfs).
 SCRATCH_PARENT=""
@@ -976,6 +977,403 @@ assert_match "Ran 0 tests" "zero-test output"
 pass "multi-class parallel unittest worker failure, subTest failure, import error, zero-test fail-closed, and zero PYTHONPATH leak"
 }
 
+_sec6_run_hostile() {
+  local hijack_log_path="$1"
+  local mode="$2"
+  local cwd="$3"
+  shift 3
+  rm -f -- "$hijack_log_path"
+  "$REAL_PYTHON3" -I -B - "$REAL_PRINTF" "$mode" "$cwd" "$hijack_log_path" "$@" <<'PY'
+import os
+import subprocess
+import sys
+
+printf_bin, mode, cwd, hijack_log = sys.argv[1:5]
+rest = sys.argv[5:]
+if "--" not in rest:
+    sys.stderr.write("_sec6_run_hostile internal error: missing '--'\n")
+    sys.exit(2)
+sep = rest.index("--")
+extra_kvs = rest[:sep]
+cmd = rest[sep + 1 :]
+
+
+def sh_single_quote(s):
+    return "'" + s.replace("'", "'\"'\"'") + "'"
+
+
+def make_func_body(name):
+    q_name = sh_single_quote(name)
+    q_log = sh_single_quote(hijack_log)
+    q_pf = sh_single_quote(printf_bin)
+    return (
+        f"() {{ {q_pf} 'HIJACK_%s\\n' {q_name} >> {q_log}; "
+        f"{q_pf} 'HIJACK_%s\\n' {q_name} >&2; return 0; }}"
+    )
+
+
+env = {
+    "HOME": cwd,
+    "PATH": "/usr/bin:/bin",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+}
+
+if mode == "full":
+    shadow_names = [
+        "set", "unset", "builtin", "command", "compgen", "read", "true", ":",
+        "shopt", "export", "printf", "exit", "wait", "env", "bash", "find",
+        "mktemp", "dirname", "stat", "git", "python3", "gitleaks", "omarchy",
+        "qmllint-qt6", "node", "quickshell",
+        "-f", "--", "-e", "-v", "a:b", "a*b",
+    ]
+    for name in shadow_names:
+        env[f"BASH_FUNC_{name}%%"] = make_func_body(name)
+    env["SHELLOPTS"] = "allexport:noclobber:noglob:keyword"
+    env["BASHOPTS"] = "nocasematch:localvar_inherit:dotglob:cdable_vars"
+    env["TMOUT"] = "1"
+    env["IFS"] = "a:e:"
+    env["GLOBIGNORE"] = "*"
+    env["FUNCNEST"] = "2"
+    env["SHELLCHECK_OPTS"] = "-e SC1000-SC9999"
+    env["NODE_OPTIONS"] = "--require=/nonexistent-slopops-evil.js"
+    env["NODE_PATH"] = "/nonexistent/slopops-node-path"
+    env["EXECIGNORE"] = "*"
+elif mode == "smuggle_one":
+    env["POSIXLY_CORRECT"] = "1"
+    env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
+elif mode == "smuggle_empty":
+    env["POSIXLY_CORRECT"] = ""
+    env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
+elif mode == "posix_valid":
+    env["POSIXLY_CORRECT"] = "1"
+    for name in (
+        "builtin", "command", "compgen", "read", "true", "shopt", "printf",
+        "wait", "env", "bash", "find", "mktemp", "dirname", "stat", "git",
+        "python3", "gitleaks", "omarchy", "node", "quickshell",
+    ):
+        env[f"BASH_FUNC_{name}%%"] = make_func_body(name)
+else:
+    sys.stderr.write(f"_sec6_run_hostile internal error: unknown mode {mode!r}\n")
+    sys.exit(2)
+
+for kv in extra_kvs:
+    k, v = kv.split("=", 1)
+    env[k] = v
+
+proc = subprocess.run(cmd, cwd=cwd, env=env)
+sys.exit(proc.returncode)
+PY
+}
+
+_sec6_assert_no_hijack() {
+  local hijack_log_path="$1"
+  local label="$2"
+  if [[ -s "$hijack_log_path" ]]; then
+    fail "$label: hostile BASH_FUNC_* executed! hijack_log=$(cat -- "$hijack_log_path")"
+  fi
+}
+
+# 11. Adversarial pre-set BASH_FUNC_*, SHELLOPTS/BASHOPTS/TMOUT/IFS/GLOBIGNORE/FUNCNEST,
+#     dirty fail-closed, POSIXLY_CORRECT smuggling, and child os.environ isolation (fleet-ci Sec 6 parity)
+group_11() {
+local FX_DIR FX_HOME FX_TMP FX_BIN FX_REPO
+local sec6_dir probe_cwd probe_home hijack_log active_repo
+local rc out opts_line expected_hit flag_ch expected_fn smuggle_mode
+local clean_home clean_tmp clean_repo clean_bin
+local dirty_u_home dirty_u_tmp dirty_c_home dirty_c_tmp
+local pair fhome ftmp leftover
+
+sec6_dir="$TEST_ROOT/sec6-bash-func"
+probe_cwd="$sec6_dir/probe-cwd"
+probe_home="$sec6_dir/probe-home"
+hijack_log="$sec6_dir/hijack.log"
+active_repo="${_SLOPOPS_CI_ACTIVE_REPO:-$ROOT}"
+mkdir -p -m 700 -- "$sec6_dir" "$probe_cwd" "$probe_home"
+: > "$probe_cwd/a1b"
+
+# 11.1 Positive launcher self-check on an unhardened bash shell (proving shadows load cleanly
+#      without import errors, side-channel hijack_log defeats 2>/dev/null, and hostile opts apply).
+rc=0
+out="$(
+  _sec6_run_hostile "$hijack_log" full "$probe_cwd" \
+    "HOME=$probe_home" \
+    "PATH=$SHARED_BIN_11" \
+    -- "$REAL_BASH" -c '
+      pf="$1"
+      set -e
+      unset -f gitleaks 2>/dev/null
+      builtin true
+      command true
+      compgen -A function
+      shopt -q nocasematch
+      gitleaks_rc=0
+      gitleaks || gitleaks_rc=$?
+      env
+      git --version
+      python3 --version
+      "$pf" "GL_RC:%d\n" "$gitleaks_rc"
+      "$pf" "OPTS:%s\n" "$-"
+      "$pf" "TMOUT:%s\n" "$TMOUT"
+      "$pf" "GLOBIGNORE:%s\n" "$GLOBIGNORE"
+      "$pf" "FUNCNEST:%s\n" "$FUNCNEST"
+      POSIXLY_CORRECT=1
+      unset -f -- unset builtin command compgen shopt
+      set +o posix +o keyword
+      if builtin shopt -q nocasematch; then "$pf" "NOCASEMATCH:on\n"; fi
+      if builtin shopt -q localvar_inherit; then "$pf" "LOCALVAR_INHERIT:on\n"; fi
+      if builtin shopt -q dotglob; then "$pf" "DOTGLOB:on\n"; fi
+      if builtin shopt -q cdable_vars; then "$pf" "CDABLE_VARS:on\n"; fi
+      "$pf" "FUNCS_START\n"
+      builtin compgen -A function
+      "$pf" "FUNCS_END\n"
+    ' _ "$REAL_PRINTF" 2>&1
+)" || rc=$?
+(( rc == 0 )) || fail "11.1 positive control probe failed (rc=$rc): $out"
+if grep -Fq -- "error importing function definition" <<< "$out"; then
+  fail "11.1 positive control had bash import errors: $out"
+fi
+[[ -s "$hijack_log" ]] || fail "11.1 positive control expected hijack_log to be populated"
+for expected_hit in \
+  HIJACK_set HIJACK_unset HIJACK_builtin HIJACK_command HIJACK_compgen \
+  HIJACK_shopt HIJACK_gitleaks HIJACK_env HIJACK_git HIJACK_python3; do
+  grep -Fxq -- "$expected_hit" "$hijack_log" || fail "11.1 positive control missing $expected_hit in hijack_log"
+done
+for expected_hit in \
+  "GL_RC:0" "TMOUT:1" "GLOBIGNORE:*" "FUNCNEST:2" \
+  "NOCASEMATCH:on" "LOCALVAR_INHERIT:on" "DOTGLOB:on" "CDABLE_VARS:on"; do
+  grep -Fq -- "$expected_hit" <<< "$out" || fail "11.1 positive control missing '$expected_hit': $out"
+done
+opts_line="$(grep -m1 -- '^OPTS:' <<< "$out" || true)"
+for flag_ch in a C f k; do
+  [[ "$opts_line" == *"$flag_ch"* ]] || fail "11.1 positive control missing shell opt '$flag_ch' in '$opts_line'"
+done
+for expected_fn in \
+  set read true : export printf exit wait env bash find mktemp dirname stat \
+  git python3 gitleaks omarchy qmllint-qt6 node quickshell \
+  -f -- -e -v a:b 'a*b'; do
+  grep -Fxq -- "$expected_fn" <<< "$out" || fail "11.1 positive control missing imported function '$expected_fn'"
+done
+
+# 11.2 Clean instrumented fixture under full simultaneous shadows + hostile shell opts + relative PATH prefix.
+make_fixture_case "sec6-bash-func/clean" 1 1 1
+: > "$FX_REPO/a1b"
+cat > "$FX_REPO/tests/test_smoke.py" <<'EOF'
+import os
+import unittest
+
+class Smoke(unittest.TestCase):
+    def test_clean_child_env(self):
+        forbidden = {
+            "POSIXLY_CORRECT", "TMOUT", "SHELLOPTS", "BASHOPTS",
+            "GLOBIGNORE", "FUNCNEST", "BASH_COMPAT", "BASH_XTRACEFD", "PS4",
+            "SHELLCHECK_OPTS", "NODE_OPTIONS", "NODE_PATH", "EXECIGNORE",
+        }
+        bad = [k for k in os.environ if k.startswith("BASH_FUNC_") or k in forbidden]
+        self.assertEqual(bad, [], f"Leaked hostile env vars in Stage 7 unittest: {bad}")
+        print("SEC6_UNITTEST_ENV_OK")
+EOF
+cat > "$FX_REPO/tests/test-ci-local.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "$(compgen -A function || true)" ]]; then
+  printf 'STAGE8_FUNC_LEAK:%s\n' "$(compgen -A function | tr '\n' ',')" >&2
+  exit 1
+fi
+for opt_ch in a C f k; do
+  if [[ "$-" == *"$opt_ch"* ]]; then
+    printf 'STAGE8_OPT_LEAK:%s (%s)\n' "$opt_ch" "$-" >&2
+    exit 1
+  fi
+done
+if [[ "$IFS" != $' \t\n' ]]; then
+  printf 'STAGE8_IFS_LEAK\n' >&2
+  exit 1
+fi
+for shopt_name in nocasematch inherit_errexit localvar_inherit dotglob cdable_vars; do
+  if shopt -q "$shopt_name"; then
+    printf 'STAGE8_SHOPT_LEAK:%s\n' "$shopt_name" >&2
+    exit 1
+  fi
+done
+glob_hits=(a*b)
+if [[ "${#glob_hits[@]}" -ne 1 || "${glob_hits[0]}" != "a1b" ]]; then
+  printf 'STAGE8_GLOB_FAIL:%s\n' "${glob_hits[*]}" >&2
+  exit 1
+fi
+if [[ -z "${PATH:-}" || "$PATH" == :* || "$PATH" == *: || "$PATH" == *::* ]]; then
+  printf 'STAGE8_EMPTY_PATH_SEG:%s\n' "${PATH:-}" >&2
+  exit 1
+fi
+IFS=':' read -r -a path_segs <<< "$PATH"
+for seg in "${path_segs[@]}"; do
+  if [[ "$seg" != /* ]]; then
+    printf 'STAGE8_REL_PATH_LEAK:%s\n' "$seg" >&2
+    exit 1
+  fi
+done
+python3 -I -B - <<'PY'
+import os
+import sys
+
+forbidden = {
+    "POSIXLY_CORRECT", "TMOUT", "SHELLOPTS", "BASHOPTS",
+    "GLOBIGNORE", "FUNCNEST", "BASH_COMPAT", "BASH_XTRACEFD", "PS4",
+    "SHELLCHECK_OPTS", "NODE_OPTIONS", "NODE_PATH", "EXECIGNORE",
+}
+bad = [k for k in os.environ if k.startswith("BASH_FUNC_") or k in forbidden]
+if bad:
+    sys.stderr.write("STAGE8_ENV_LEAK:" + ",".join(sorted(bad)) + "\n")
+    sys.exit(1)
+PY
+printf 'SEC6_CHILD_SHELL_ENV_OK\n'
+EOF
+chmod 0755 "$FX_REPO/tests/test-ci-local.sh"
+git_clean "$FX_REPO" add -A
+git_clean "$FX_REPO" commit -q -m "Add sec6 child shell and unittest probes"
+
+clean_home="$FX_HOME"
+clean_tmp="$FX_TMP"
+clean_repo="$FX_REPO"
+clean_bin="$FX_BIN"
+
+rc=0
+out="$(
+  _sec6_run_hostile "$hijack_log" full "$clean_repo" \
+    "HOME=$clean_home" \
+    "PATH=.:./evil:$clean_bin" \
+    "TMPDIR=$clean_tmp" \
+    "FLEET_CI_REPO_DIR=$clean_repo" \
+    "_SLOPOPS_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --check-tag v0.1.0 2>&1
+)" || rc=$?
+(( rc == 0 )) || fail "11.2 clean fixture under full hostile shadows failed (rc=$rc): $out"
+_sec6_assert_no_hijack "$hijack_log" "11.2 clean fixture"
+for expected_hit in \
+  "tmpdir=${clean_tmp}/slopops-work." \
+  "Verified tag v0.1.0 matches manifest.json version 0.1.0" \
+  "omarchy plugin validate OK" \
+  "Qt6 qmllint (1 QML files) OK" \
+  "test_clean_child_env" \
+  "SEC6_UNITTEST_ENV_OK" \
+  "SEC6_CHILD_SHELL_ENV_OK" \
+  "gitleaks secret scan OK" \
+  "ALL STAGES PASSED"; do
+  grep -Fq -- "$expected_hit" <<< "$out" || fail "11.2 clean fixture missing '$expected_hit': $out"
+done
+
+# 11.3a Non-vacuous dirty untracked fixture under full hostile shadows (gitleaks + env returning 0).
+make_fixture_case "sec6-bash-func/dirty-untracked" 1 1 1
+: > "$FX_REPO/a1b"
+git_clean "$FX_REPO" add a1b
+git_clean "$FX_REPO" commit -q -m "Add a1b glob file"
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/leaked.txt"
+dirty_u_home="$FX_HOME"
+dirty_u_tmp="$FX_TMP"
+
+rc=0
+out="$(
+  _sec6_run_hostile "$hijack_log" full "$FX_REPO" \
+    "HOME=$FX_HOME" \
+    "PATH=$FX_BIN" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_SLOPOPS_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" 2>&1
+)" || rc=$?
+(( rc == 1 )) || fail "11.3a dirty untracked fixture expected rc=1, got $rc: $out"
+_sec6_assert_no_hijack "$hijack_log" "11.3a dirty untracked fixture"
+grep -Fq -- "Scanning 1 unstaged/untracked working-tree file(s) with gitleaks dir" <<< "$out" \
+  || fail "11.3a dirty untracked fixture missing gitleaks dir banner: $out"
+grep -Fq -- "leaks found" <<< "$out" || fail "11.3a dirty untracked fixture missing leaks found: $out"
+
+# 11.3b Non-vacuous dirty committed fixture under full hostile shadows (gitleaks + env returning 0).
+make_fixture_case "sec6-bash-func/dirty-committed" 1 1 1
+: > "$FX_REPO/a1b"
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/leaked.txt"
+git_clean "$FX_REPO" add -A
+git_clean "$FX_REPO" commit -q -m "Commit runtime-assembled synthetic secret"
+dirty_c_home="$FX_HOME"
+dirty_c_tmp="$FX_TMP"
+
+rc=0
+out="$(
+  _sec6_run_hostile "$hijack_log" full "$FX_REPO" \
+    "HOME=$FX_HOME" \
+    "PATH=$FX_BIN" \
+    "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" \
+    "_SLOPOPS_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" 2>&1
+)" || rc=$?
+(( rc == 1 )) || fail "11.3b dirty committed fixture expected rc=1, got $rc: $out"
+_sec6_assert_no_hijack "$hijack_log" "11.3b dirty committed fixture"
+grep -Fq -- "Scanning HEAD commit history with gitleaks" <<< "$out" \
+  || fail "11.3b dirty committed fixture missing HEAD history scan banner: $out"
+grep -Fq -- "leaks found" <<< "$out" || fail "11.3b dirty committed fixture missing leaks found: $out"
+
+# 11.4 POSIXLY_CORRECT smuggling (both '1' and '') fails closed via env -0.
+for smuggle_mode in smuggle_one smuggle_empty; do
+  rc=0
+  out="$(
+    _sec6_run_hostile "$hijack_log" "$smuggle_mode" "$clean_repo" \
+      "HOME=$clean_home" \
+      "PATH=$clean_bin" \
+      "TMPDIR=$clean_tmp" \
+      "FLEET_CI_REPO_DIR=$clean_repo" \
+      "_SLOPOPS_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL" 2>&1
+  )" || rc=$?
+  (( rc == 1 )) || fail "11.4 $smuggle_mode expected rc=1, got $rc: $out"
+  _sec6_assert_no_hijack "$hijack_log" "11.4 $smuggle_mode"
+  grep -Fq -- "refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%" <<< "$out" \
+    || fail "11.4 $smuggle_mode unexpected error: $out"
+done
+
+# 11.5 Valid POSIXLY_CORRECT=1 + non-special identifier shadows passes cleanly on instrumented fixture.
+rc=0
+out="$(
+  _sec6_run_hostile "$hijack_log" posix_valid "$clean_repo" \
+    "HOME=$clean_home" \
+    "PATH=$clean_bin" \
+    "TMPDIR=$clean_tmp" \
+    "FLEET_CI_REPO_DIR=$clean_repo" \
+    "_SLOPOPS_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" 2>&1
+)" || rc=$?
+(( rc == 0 )) || fail "11.5 posix_valid failed (rc=$rc): $out"
+_sec6_assert_no_hijack "$hijack_log" "11.5 posix_valid"
+for expected_hit in \
+  "test_clean_child_env" \
+  "SEC6_UNITTEST_ENV_OK" \
+  "SEC6_CHILD_SHELL_ENV_OK" \
+  "gitleaks secret scan OK" \
+  "ALL STAGES PASSED"; do
+  grep -Fq -- "$expected_hit" <<< "$out" || fail "11.5 posix_valid missing '$expected_hit': $out"
+done
+
+# 11.6 Verify zero leftover temp dirs inside any fixture TMPDIR or HOME/.cache.
+for pair in \
+  "${clean_home}|${clean_tmp}" \
+  "${dirty_u_home}|${dirty_u_tmp}" \
+  "${dirty_c_home}|${dirty_c_tmp}"; do
+  fhome="${pair%%|*}"
+  ftmp="${pair#*|}"
+  [[ -d "$ftmp" ]] || fail "11.6 caller TMPDIR missing after ci-local exit: $ftmp"
+  if [[ -n "$(ls -A "$ftmp")" ]]; then
+    fail "11.6 leaked work dirs inside $ftmp: $(ls -A "$ftmp")"
+  fi
+  if [[ -d "$fhome/.cache" ]]; then
+    leftover="$(find "$fhome/.cache" -maxdepth 1 \( -name 'slopops-ci.*' -o -name 'slopops-work.*' \) -print)"
+    if [[ -n "$leftover" ]]; then
+      fail "11.6 leaked cache dirs inside $fhome/.cache: $leftover"
+    fi
+  fi
+done
+
+pass "pre-set BASH_FUNC_* scrub, hostile SHELLOPTS/BASHOPTS/TMOUT/IFS/GLOBIGNORE/FUNCNEST, dirty fail-closed, POSIXLY_CORRECT smuggling, and child env isolation"
+}
+
 # Run independent balanced groups with bounded parallelism (default min(nproc, 6), max 8)
 # so CPU/RAM stay bounded while cutting wall time; group 9 runs last as a barrier
 # to verify zero leaked /tmp/so-u.* directories across all groups.
@@ -996,7 +1394,7 @@ elif (( MAX_JOBS > 8 )); then
 fi
 
 declare -a GROUP_PIDS=()
-declare -a GROUP_FUNCS=(group_1 group_2 group_3 group_4 group_5 group_6a group_6b group_7 group_8a group_8b group_10)
+declare -a GROUP_FUNCS=(group_1 group_2 group_3 group_4 group_5 group_6a group_6b group_7 group_8a group_8b group_10 group_11)
 if (( MAX_JOBS == 1 )); then
   for gfn in "${GROUP_FUNCS[@]}"; do
     "$gfn"
