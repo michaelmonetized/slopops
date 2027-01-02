@@ -96,7 +96,8 @@ builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMP
   IN_GIT_REPO GIT_REPO_CHECKED CHECK_TAG CHECK_TAG_SET \
   READLINK_BIN PYTHON3_BIN ENV_BIN FIND_BIN MKTEMP_BIN DIRNAME_BIN STAT_BIN \
   BASH_BIN GIT_BIN GITLEAKS_BIN SHELLCHECK_BIN OMARCHY_BIN QMLLINT_BIN NODE_BIN QUICKSHELL_BIN \
-  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed
+  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed \
+  _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
 
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, NODE_*, BUN_*,
 # NPM_*, npm_*, and non-CI SLOPOPS_* overrides so syntax checks, tests,
@@ -616,6 +617,7 @@ validate_dir_py() {
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -628,6 +630,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def die(msg):
@@ -742,18 +757,7 @@ bootstrap_paths_py() {
 import os
 import stat
 import sys
-
-(
-    home_raw,
-    script_source,
-    script_parent,
-    invoked_script,
-    invoked_parent,
-    env_slop_repo,
-    env_fleet_repo,
-    active_repo,
-    tmpdir_raw,
-) = sys.argv[1:10]
+import warnings
 
 
 def err_write(msg):
@@ -768,9 +772,35 @@ def err_write(msg):
         pass
 
 
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
+
+
 def die(msg):
     err_write(f"ERROR [ci-local]: {msg}\n")
     sys.exit(1)
+
+
+(
+    home_raw,
+    script_source,
+    script_parent,
+    invoked_script,
+    invoked_parent,
+    env_slop_repo,
+    env_fleet_repo,
+    active_repo,
+    tmpdir_raw,
+) = sys.argv[1:10]
 
 
 def validate_dir(mode, raw, label):
@@ -1171,6 +1201,7 @@ detect_git_repo() {
     [[ ! -L "$REPO_DIR/.git" ]] || die "Refusing symlinked .git in repository root: $REPO_DIR/.git"
     [[ -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ]] || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
     GIT_BIN="$(resolve_nonshim git)" || die "Repository contains .git but git is not found on PATH"
+    [[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]] || die "Invalid GIT_BIN path: $GIT_BIN"
     local git_top canon_top _py_rc=0
     git_top="$("$GIT_BIN" rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
     if [[ "$git_top" == "$REPO_DIR" && ! -L "$git_top" && -d "$git_top" ]]; then
@@ -1241,6 +1272,7 @@ import os
 import shutil
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -1255,9 +1287,30 @@ def err_write(msg):
         pass
 
 
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
+
+
 def fail(msg):
     err_write(f"ERROR [ci-local]: {msg}\n")
     sys.exit(1)
+
+
+def _safe_close(fd):
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
@@ -1322,9 +1375,10 @@ def stage_one(root_fd, scan_root_fd, rel):
                 next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
                 fail(f"refusing unsafe or symlinked directory component '{comp}' in {rel}: {exc}")
-            if cur_fd != root_fd:
-                os.close(cur_fd)
+            prev_fd = cur_fd
             cur_fd = next_fd
+            if prev_fd != root_fd:
+                _safe_close(prev_fd)
 
         try:
             leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
@@ -1360,9 +1414,10 @@ def stage_one(root_fd, scan_root_fd, rel):
                 next_dst_fd = os.open(comp, dir_flags, dir_fd=dst_cur_fd)
             except OSError as exc:
                 fail(f"failed to open staging directory '{comp}' for {rel}: {exc}")
-            if dst_cur_fd != scan_root_fd:
-                os.close(dst_cur_fd)
+            prev_dst_fd = dst_cur_fd
             dst_cur_fd = next_dst_fd
+            if prev_dst_fd != scan_root_fd:
+                _safe_close(prev_dst_fd)
 
         try:
             dst_fd = os.open(parts[-1], dst_flags, 0o600, dir_fd=dst_cur_fd)
@@ -1378,14 +1433,18 @@ def stage_one(root_fd, scan_root_fd, rel):
             fail(f"failed to copy file during secret scan: {rel} ({exc})")
         return True
     finally:
-        if dst_fd >= 0:
-            os.close(dst_fd)
-        if leaf_fd >= 0:
-            os.close(leaf_fd)
-        if dst_cur_fd != scan_root_fd:
-            os.close(dst_cur_fd)
-        if cur_fd != root_fd:
-            os.close(cur_fd)
+        try:
+            _safe_close(dst_fd)
+        finally:
+            try:
+                _safe_close(leaf_fd)
+            finally:
+                try:
+                    if dst_cur_fd != scan_root_fd:
+                        _safe_close(dst_cur_fd)
+                finally:
+                    if cur_fd != root_fd:
+                        _safe_close(cur_fd)
 
 
 root_fd = -1
@@ -1422,10 +1481,10 @@ try:
         if stage_one(root_fd, scan_root_fd, rel):
             copied += 1
 finally:
-    if scan_root_fd >= 0:
-        os.close(scan_root_fd)
-    if root_fd >= 0:
-        os.close(root_fd)
+    try:
+        _safe_close(scan_root_fd)
+    finally:
+        _safe_close(root_fd)
 
 sys.stdout.write(str(copied))
 PY
@@ -1537,6 +1596,7 @@ discover_all_files() {
 import os
 import subprocess
 import sys
+import warnings
 
 
 def err_write(msg):
@@ -1549,6 +1609,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -1670,6 +1743,7 @@ if (( CHECK_TAG_SET == 1 )); then
 import json
 import os
 import sys
+import warnings
 
 
 def out_write(msg):
@@ -1694,6 +1768,19 @@ def err_write(msg):
             view = view[n:]
     except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
